@@ -141,11 +141,12 @@ function loadDatabase(): ServerDatabase {
 function saveDatabase(data: ServerDatabase): void {
   ensureDataDir();
   const tmpFile = `${DB_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf8');
+  fs.writeFileSync(tmpFile, JSON.stringify(data), 'utf8');
   fs.renameSync(tmpFile, DB_FILE);
 }
 
 let db: ServerDatabase = loadDatabase();
+let processedOpIdSet = new Set<string>(db.processedOpIds);
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -643,7 +644,31 @@ function createZipBuffer(entries: Array<{ name: string; data: Buffer }>): Buffer
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('etag', 'strong');
   app.use(express.json({ limit: '20mb' }));
+
+  // Built-in gzip compression for API JSON & text responses (> 1 KB)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const accept = String(req.headers['accept-encoding'] || '');
+    if (!accept.includes('gzip')) {
+      next();
+      return;
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      const jsonStr = JSON.stringify(body);
+      if (jsonStr.length < 1024) {
+        return origJson(body);
+      }
+      const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'), { level: zlib.constants.Z_BEST_SPEED });
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Vary', 'Accept-Encoding');
+      return res.send(gz);
+    }) as typeof res.json;
+    next();
+  });
 
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     res.json({
@@ -794,7 +819,7 @@ async function startServer(): Promise<void> {
 
     for (const op of ops.slice(0, 500)) {
       if (!op || typeof op.opId !== 'string' || !op.opId) continue;
-      if (db.processedOpIds.includes(op.opId)) {
+      if (processedOpIdSet.has(op.opId)) {
         ackOpIds.push(op.opId);
         continue;
       }
@@ -802,12 +827,14 @@ async function startServer(): Promise<void> {
       if (result.ok) {
         ackOpIds.push(op.opId);
         db.processedOpIds.push(op.opId);
+        processedOpIdSet.add(op.opId);
         if (result.summary) summaries.push(result.summary);
       }
     }
 
     if (db.processedOpIds.length > 10000) {
       db.processedOpIds = db.processedOpIds.slice(-10000);
+      processedOpIdSet = new Set(db.processedOpIds);
     }
 
     if (summaries.length > 0) {
@@ -921,7 +948,7 @@ async function startServer(): Promise<void> {
         date,
         studentId,
         groupId,
-        attendance: (['حاضر', 'غائب', 'متأخر', 'غياب مبرر'].includes(att) ? att : 'حاضر') as DailyRecord['attendance'],
+        attendance: (['حاضر', 'غائب', 'متأخر', 'غياب غير مبرر', 'غياب مبرر'].includes(att) ? att : 'حاضر') as DailyRecord['attendance'],
         behavior: (['ممتاز', 'جيد جداً', 'جيد', 'متوسط', 'يحتاج متابعة'].includes(beh) ? beh : 'ممتاز') as DailyRecord['behavior'],
         notes: sanitizeText(obj.notes, 300),
         hifzList: sanitizeHifzList(obj.hifzList),
@@ -1038,8 +1065,20 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    const assetsPath = path.join(distPath, 'assets');
+    app.use('/assets', express.static(assetsPath, { maxAge: '1y', immutable: true }));
+    app.use(
+      express.static(distPath, {
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

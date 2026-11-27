@@ -49,6 +49,41 @@ import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 
 type TabKey = 'daily' | 'attendance' | 'revision' | 'reports' | 'mutun' | 'students' | 'groups';
 
+const SESSION_STORAGE_KEY = 'bilal_mosque_session_v1';
+
+function loadSavedSession(): { user: AuthUser | null; token: string } {
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return { user: null, token: '' };
+    const parsed = JSON.parse(raw) as { user?: AuthUser; token?: string };
+    if (!parsed?.user || typeof parsed.user.role !== 'string') {
+      return { user: null, token: '' };
+    }
+    return {
+      user: parsed.user,
+      token: typeof parsed.token === 'string' ? parsed.token : '',
+    };
+  } catch {
+    return { user: null, token: '' };
+  }
+}
+
+function saveSavedSession(user: AuthUser, token: string): void {
+  try {
+    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ user, token }));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearSavedSession(): void {
+  try {
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
 function isJsonResponse(res: Response): boolean {
   const ct = res.headers.get('content-type') || '';
   return ct.toLowerCase().includes('application/json');
@@ -69,11 +104,12 @@ export default function App() {
   const localStateRef = useRef<LocalStoreState>(localState);
   localStateRef.current = localState;
 
-  const tokenRef = useRef<string>('');
+  const initialSession = useRef(loadSavedSession());
+  const tokenRef = useRef<string>(initialSession.current.token);
   const syncingRef = useRef<boolean>(false);
 
-  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
-  const currentUserRef = useRef<AuthUser | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(initialSession.current.user);
+  const currentUserRef = useRef<AuthUser | null>(currentUser);
   currentUserRef.current = currentUser;
   const [activeTab, setActiveTab] = useState<TabKey>('daily');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -84,6 +120,8 @@ export default function App() {
   const [serverAvailable, setServerAvailable] = useState<boolean>(true);
   const serverAvailableRef = useRef<boolean>(true);
   serverAvailableRef.current = serverAvailable;
+  const isStaticHostRef = useRef<boolean>(false);
+  const serverNeedsAdminInitRef = useRef<boolean>(false);
   const [adminConfigured, setAdminConfigured] = useState<boolean>(true);
   const [publicGroups, setPublicGroups] = useState<GroupInfo[]>(
     () => loadLocalState().snapshot.groups
@@ -129,11 +167,18 @@ export default function App() {
   }, []);
 
   const fetchAuthStatus = useCallback(async () => {
-    const activateStandaloneMode = () => {
-      setServerAvailable(false);
-      serverAvailableRef.current = false;
+    const activateStandaloneMode = (isConfirmedStatic: boolean) => {
+      if (isConfirmedStatic) {
+        isStaticHostRef.current = true;
+        setServerAvailable(false);
+        serverAvailableRef.current = false;
+      }
       const hasLocalAdmin = Boolean(localStateRef.current.offlineVerifiers['admin']);
-      setAdminConfigured(hasLocalAdmin);
+      if (hasLocalAdmin || !isConfirmedStatic) {
+        setAdminConfigured(hasLocalAdmin || true);
+      } else {
+        setAdminConfigured(false);
+      }
       if (localStateRef.current.snapshot.groups.length === 0) {
         const seed = createDefaultSeedSnapshot();
         setPublicGroups(seed.groups);
@@ -144,22 +189,36 @@ export default function App() {
     };
 
     if (!navigator.onLine) {
-      if (!serverAvailableRef.current) activateStandaloneMode();
       return;
     }
     try {
       const res = await fetch('/api/auth/status');
+      if (res.status === 404 || (res.ok && !isJsonResponse(res))) {
+        activateStandaloneMode(true);
+        return;
+      }
       if (!res.ok || !isJsonResponse(res)) {
-        activateStandaloneMode();
+        // Temporary 502/503 (e.g. Render cold start) — keep server mode active
         return;
       }
       const data = (await res.json()) as {
         adminConfigured: boolean;
         groups: GroupInfo[];
       };
+      isStaticHostRef.current = false;
       setServerAvailable(true);
       serverAvailableRef.current = true;
-      setAdminConfigured(Boolean(data.adminConfigured));
+      serverNeedsAdminInitRef.current = !data.adminConfigured;
+
+      const hasLocalAdmin = Boolean(localStateRef.current.offlineVerifiers['admin']);
+      if (!data.adminConfigured && hasLocalAdmin) {
+        // Server restarted (ephemeral disk) but this device already has a valid admin verifier.
+        // Keep adminConfigured=true so user is not forced to reset password; auto-recover on login/sync.
+        setAdminConfigured(true);
+      } else {
+        setAdminConfigured(Boolean(data.adminConfigured));
+      }
+
       if (Array.isArray(data.groups)) {
         setPublicGroups(data.groups);
         updateLocalState((prev) => {
@@ -173,7 +232,7 @@ export default function App() {
         });
       }
     } catch {
-      activateStandaloneMode();
+      // Network error / offline — do NOT mark as static host
     }
   }, [updateLocalState]);
 
@@ -182,14 +241,18 @@ export default function App() {
   }, [fetchAuthStatus]);
 
   const syncWithServer = useCallback(async () => {
-    if (!navigator.onLine || syncingRef.current || !serverAvailableRef.current) return;
+    if (!navigator.onLine || syncingRef.current || isStaticHostRef.current) return;
+    if (!serverAvailableRef.current) {
+      await fetchAuthStatus();
+      if (isStaticHostRef.current) return;
+    }
     const activeUser = currentUserRef.current;
     const token = tokenRef.current;
     const allPending = localStateRef.current.pendingQueue;
     const eligibleQueue = allPending.filter((op) => canUserSyncOp(op, activeUser));
 
     if (!token) {
-      if (activeUser && eligibleQueue.length > 0) {
+      if (activeUser && activeUser.role !== 'parent' && eligibleQueue.length > 0) {
         setNeedsReauthToSync(true);
       }
       return;
@@ -291,13 +354,13 @@ export default function App() {
       syncingRef.current = false;
       setIsSyncing(false);
     }
-  }, [updateLocalState]);
+  }, [fetchAuthStatus, updateLocalState]);
 
   useEffect(() => {
-    const handleOnline = () => {
+    const handleOnline = async () => {
       setIsOnline(true);
-      fetchAuthStatus();
-      syncWithServer();
+      await fetchAuthStatus();
+      await syncWithServer();
     };
     const handleOffline = () => {
       setIsOnline(false);
@@ -351,6 +414,7 @@ export default function App() {
               return;
             }
             tokenRef.current = data.token;
+            saveSavedSession(data.user, data.token);
             setAdminConfigured(true);
             setCurrentUser(data.user);
             setActiveTab('daily');
@@ -383,6 +447,7 @@ export default function App() {
       const nextSnap = applyOperationsLocally(baseSnap, localStateRef.current.pendingQueue);
       tokenRef.current = '';
       currentUserRef.current = user;
+      saveSavedSession(user, '');
       setAdminConfigured(true);
       setCurrentUser(user);
       setActiveTab('daily');
@@ -407,22 +472,66 @@ export default function App() {
     setAuthLoading(true);
     setAuthError('');
 
-    if (navigator.onLine && serverAvailableRef.current) {
+    if (navigator.onLine && !isStaticHostRef.current) {
       try {
+        if (serverNeedsAdminInitRef.current && role === 'admin') {
+          const cachedAdmin = localStateRef.current.offlineVerifiers['admin'];
+          if (cachedAdmin && (await verifyOfflinePassword(password, cachedAdmin))) {
+            const setupRes = await fetch('/api/auth/setup-admin', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ password }),
+            });
+            if (setupRes.ok && isJsonResponse(setupRes)) {
+              const setupData = await setupRes.json();
+              serverNeedsAdminInitRef.current = false;
+              tokenRef.current = setupData.token;
+              currentUserRef.current = setupData.user;
+              saveSavedSession(setupData.user, setupData.token);
+              setCurrentUser(setupData.user);
+              setActiveTab('daily');
+              setNeedsReauthToSync(false);
+              if (localStateRef.current.snapshot.students.length > 0) {
+                await fetch('/api/import', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${setupData.token}`,
+                  },
+                  body: JSON.stringify({ data: localStateRef.current.snapshot }),
+                }).catch(() => {});
+              }
+              setAuthLoading(false);
+              if (localStateRef.current.pendingQueue.length > 0) {
+                setTimeout(() => syncWithServer(), 50);
+              }
+              return;
+            }
+          }
+        }
+
         const res = await fetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ role, password }),
         });
-        if (isJsonResponse(res)) {
+        if (res.status === 404 || (res.ok && !isJsonResponse(res))) {
+          isStaticHostRef.current = true;
+          setServerAvailable(false);
+          serverAvailableRef.current = false;
+        } else if (isJsonResponse(res)) {
           const data = await res.json();
           if (!res.ok) {
             setAuthError(data.error || 'بيانات الدخول غير صحيحة.');
             setAuthLoading(false);
             return;
           }
+          isStaticHostRef.current = false;
+          setServerAvailable(true);
+          serverAvailableRef.current = true;
           tokenRef.current = data.token;
           currentUserRef.current = data.user;
+          saveSavedSession(data.user, data.token);
           setCurrentUser(data.user);
           setActiveTab('daily');
           setNeedsReauthToSync(false);
@@ -444,13 +553,9 @@ export default function App() {
             setTimeout(() => syncWithServer(), 50);
           }
           return;
-        } else {
-          setServerAvailable(false);
-          serverAvailableRef.current = false;
         }
       } catch {
-        setServerAvailable(false);
-        serverAvailableRef.current = false;
+        // Network error / server unreachable — fall through to offline verification
       }
     }
 
@@ -459,10 +564,11 @@ export default function App() {
     if (ok && verifier) {
       tokenRef.current = '';
       currentUserRef.current = verifier.user;
+      saveSavedSession(verifier.user, '');
       setCurrentUser(verifier.user);
       setActiveTab('daily');
       setAuthError('');
-      if (serverAvailableRef.current && navigator.onLine && localStateRef.current.pendingQueue.length > 0) {
+      if (!isStaticHostRef.current && navigator.onLine && localStateRef.current.pendingQueue.length > 0) {
         setNeedsReauthToSync(true);
       }
     } else if (verifier) {
@@ -553,6 +659,7 @@ export default function App() {
 
   const handleLogout = () => {
     saveLocalState(localStateRef.current);
+    clearSavedSession();
     tokenRef.current = '';
     setCurrentUser(null);
     setNeedsReauthToSync(false);
@@ -576,9 +683,9 @@ export default function App() {
       updateLocalState((prev) => ({
         ...prev,
         snapshot: applyOperationsLocally(prev.snapshot, [op]),
-        pendingQueue: serverAvailableRef.current ? [...prev.pendingQueue, op] : prev.pendingQueue,
+        pendingQueue: !isStaticHostRef.current ? [...prev.pendingQueue, op] : prev.pendingQueue,
       }));
-      if (serverAvailableRef.current && navigator.onLine && tokenRef.current) {
+      if (!isStaticHostRef.current && navigator.onLine && tokenRef.current) {
         setTimeout(() => syncWithServer(), 80);
       }
     },
@@ -946,7 +1053,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => syncWithServer()}
-              disabled={!serverAvailable || !isOnline || isSyncing}
+              disabled={!isOnline || isSyncing}
               className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 pendingCount > 0
                   ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
