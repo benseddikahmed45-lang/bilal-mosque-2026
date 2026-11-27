@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: mosque-bilal
+    env: node
+    plan: free
+    buildCommand: npm install --legacy-peer-deps && npm run build:all
+    startCommand: node server.cjs
+    envVars:
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+    disk:
+      name: mosque-data
+      mountPath: /opt/render/project/src/data
+      sizeGB: 1
