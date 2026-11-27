@@ -201,40 +201,64 @@ export default function App() {
 
     try {
       if (eligibleQueue.length > 0) {
-        const res = await fetch('/api/sync', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ operations: eligibleQueue }),
-        });
+        // Send operations in small chunks (max 5 ops or ~800KB per request) to avoid payload limits on mobile/offline sync
+        const chunks: SyncOperation[][] = [];
+        let currentChunk: SyncOperation[] = [];
+        let currentBytes = 0;
 
-        if (res.status === 401) {
-          tokenRef.current = '';
-          setNeedsReauthToSync(true);
-          return;
+        for (const op of eligibleQueue) {
+          const opSize = JSON.stringify(op).length;
+          if (
+            currentChunk.length > 0 &&
+            (currentChunk.length >= 5 || currentBytes + opSize > 800_000)
+          ) {
+            chunks.push(currentChunk);
+            currentChunk = [];
+            currentBytes = 0;
+          }
+          currentChunk.push(op);
+          currentBytes += opSize;
         }
-        if (!res.ok) {
-          throw new Error('Sync failed');
+        if (currentChunk.length > 0) {
+          chunks.push(currentChunk);
         }
 
-        const data = (await res.json()) as {
-          ackOpIds: string[];
-          snapshot: LocalStoreState['snapshot'];
-        };
-        const ackSet = new Set(data.ackOpIds || []);
-        updateLocalState((prev) => {
-          const remaining = prev.pendingQueue.filter((op) => !ackSet.has(op.opId));
-          const mergedSnapshot = applyOperationsLocally(data.snapshot, remaining);
-          return {
-            ...prev,
-            snapshot: mergedSnapshot,
-            pendingQueue: remaining,
-            lastSyncedAt: Date.now(),
+        for (const chunk of chunks) {
+          const res = await fetch('/api/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ operations: chunk }),
+          });
+
+          if (res.status === 401) {
+            tokenRef.current = '';
+            setNeedsReauthToSync(true);
+            return;
+          }
+          if (!res.ok) {
+            throw new Error('Sync failed');
+          }
+
+          const data = (await res.json()) as {
+            ackOpIds: string[];
+            snapshot: LocalStoreState['snapshot'];
           };
-        });
-        setPublicGroups(data.snapshot.groups);
+          const ackSet = new Set(data.ackOpIds || []);
+          updateLocalState((prev) => {
+            const remaining = prev.pendingQueue.filter((op) => !ackSet.has(op.opId));
+            const mergedSnapshot = applyOperationsLocally(data.snapshot, remaining);
+            return {
+              ...prev,
+              snapshot: mergedSnapshot,
+              pendingQueue: remaining,
+              lastSyncedAt: Date.now(),
+            };
+          });
+          setPublicGroups(data.snapshot.groups);
+        }
         setNeedsReauthToSync(false);
       } else {
         const res = await fetch('/api/data', {

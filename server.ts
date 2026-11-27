@@ -643,7 +643,7 @@ function createZipBuffer(entries: Array<{ name: string; data: Buffer }>): Buffer
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     res.json({
