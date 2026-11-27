@@ -1,0 +1,1241 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  BarChart3,
+  BookMarked,
+  BookOpen,
+  BookText,
+  Building2,
+  LogOut,
+  Menu,
+  RefreshCw,
+  UserCheck,
+  Users,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type {
+  AuthUser,
+  DailyRecord,
+  GroupInfo,
+  RevisionRecord,
+  Student,
+  SyncOperation,
+  SyncOperationType,
+} from './types.ts';
+import {
+  applyOperationsLocally,
+  createDefaultSeedSnapshot,
+  createOfflineVerifier,
+  isGuardianMatch,
+  loadLocalState,
+  saveLocalState,
+  verifyOfflinePassword,
+  type DailyDraft,
+  type LocalStoreState,
+  type RevisionDraft,
+} from './lib/offlineStore.ts';
+import { LoginView } from './components/LoginView.tsx';
+import { AttendanceView } from './components/AttendanceView.tsx';
+import { DailyEvaluationView } from './components/DailyEvaluationView.tsx';
+import { ParentPortalView } from './components/ParentPortalView.tsx';
+import { RevisionView } from './components/RevisionView.tsx';
+import { ReportsView } from './components/ReportsView.tsx';
+import { StudentsView } from './components/StudentsView.tsx';
+import { GroupsSettingsView } from './components/GroupsSettingsView.tsx';
+import { MutunView } from './components/MutunView.tsx';
+import { StudentProfileModal } from './components/StudentProfileModal.tsx';
+import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+
+type TabKey = 'daily' | 'attendance' | 'revision' | 'reports' | 'mutun' | 'students' | 'groups';
+
+function isJsonResponse(res: Response): boolean {
+  const ct = res.headers.get('content-type') || '';
+  return ct.toLowerCase().includes('application/json');
+}
+
+function canUserSyncOp(op: SyncOperation, user: AuthUser | null): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (!op.actorRoleKey) {
+    const pGroup = typeof op.payload?.groupId === 'string' ? op.payload.groupId : '';
+    return !pGroup || pGroup === user.groupId;
+  }
+  return op.actorRoleKey === user.groupId;
+}
+
+export default function App() {
+  const [localState, setLocalState] = useState<LocalStoreState>(() => loadLocalState());
+  const localStateRef = useRef<LocalStoreState>(localState);
+  localStateRef.current = localState;
+
+  const tokenRef = useRef<string>('');
+  const syncingRef = useRef<boolean>(false);
+
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const currentUserRef = useRef<AuthUser | null>(null);
+  currentUserRef.current = currentUser;
+  const [activeTab, setActiveTab] = useState<TabKey>('daily');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [serverAvailable, setServerAvailable] = useState<boolean>(true);
+  const serverAvailableRef = useRef<boolean>(true);
+  serverAvailableRef.current = serverAvailable;
+  const [adminConfigured, setAdminConfigured] = useState<boolean>(true);
+  const [publicGroups, setPublicGroups] = useState<GroupInfo[]>(
+    () => loadLocalState().snapshot.groups
+  );
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState('');
+  const [needsReauthToSync, setNeedsReauthToSync] = useState(false);
+  const [reauthPassword, setReauthPassword] = useState('');
+
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [editingStudent, setEditingStudent] = useState<Student | null>(null);
+
+  const updateLocalState = useCallback(
+    (updater: (prev: LocalStoreState) => LocalStoreState) => {
+      setLocalState((prev) => {
+        const next = updater(prev);
+        localStateRef.current = next;
+        saveLocalState(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  // Guarantee state is flushed synchronously when exiting/hiding the app
+  useEffect(() => {
+    const flushOnExit = () => {
+      saveLocalState(localStateRef.current);
+    };
+    window.addEventListener('beforeunload', flushOnExit);
+    window.addEventListener('pagehide', flushOnExit);
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') flushOnExit();
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('beforeunload', flushOnExit);
+      window.removeEventListener('pagehide', flushOnExit);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
+  }, []);
+
+  const fetchAuthStatus = useCallback(async () => {
+    const activateStandaloneMode = () => {
+      setServerAvailable(false);
+      serverAvailableRef.current = false;
+      const hasLocalAdmin = Boolean(localStateRef.current.offlineVerifiers['admin']);
+      setAdminConfigured(hasLocalAdmin);
+      if (localStateRef.current.snapshot.groups.length === 0) {
+        const seed = createDefaultSeedSnapshot();
+        setPublicGroups(seed.groups);
+        updateLocalState((prev) =>
+          prev.snapshot.groups.length === 0 ? { ...prev, snapshot: seed } : prev
+        );
+      }
+    };
+
+    if (!navigator.onLine) {
+      if (!serverAvailableRef.current) activateStandaloneMode();
+      return;
+    }
+    try {
+      const res = await fetch('/api/auth/status');
+      if (!res.ok || !isJsonResponse(res)) {
+        activateStandaloneMode();
+        return;
+      }
+      const data = (await res.json()) as {
+        adminConfigured: boolean;
+        groups: GroupInfo[];
+      };
+      setServerAvailable(true);
+      serverAvailableRef.current = true;
+      setAdminConfigured(Boolean(data.adminConfigured));
+      if (Array.isArray(data.groups)) {
+        setPublicGroups(data.groups);
+        updateLocalState((prev) => {
+          if (prev.snapshot.groups.length === 0) {
+            return {
+              ...prev,
+              snapshot: { ...prev.snapshot, groups: data.groups },
+            };
+          }
+          return prev;
+        });
+      }
+    } catch {
+      activateStandaloneMode();
+    }
+  }, [updateLocalState]);
+
+  useEffect(() => {
+    fetchAuthStatus();
+  }, [fetchAuthStatus]);
+
+  const syncWithServer = useCallback(async () => {
+    if (!navigator.onLine || syncingRef.current || !serverAvailableRef.current) return;
+    const activeUser = currentUserRef.current;
+    const token = tokenRef.current;
+    const allPending = localStateRef.current.pendingQueue;
+    const eligibleQueue = allPending.filter((op) => canUserSyncOp(op, activeUser));
+
+    if (!token) {
+      if (activeUser && eligibleQueue.length > 0) {
+        setNeedsReauthToSync(true);
+      }
+      return;
+    }
+
+    syncingRef.current = true;
+    setIsSyncing(true);
+    setSyncError('');
+
+    try {
+      if (eligibleQueue.length > 0) {
+        const res = await fetch('/api/sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ operations: eligibleQueue }),
+        });
+
+        if (res.status === 401) {
+          tokenRef.current = '';
+          setNeedsReauthToSync(true);
+          return;
+        }
+        if (!res.ok) {
+          throw new Error('Sync failed');
+        }
+
+        const data = (await res.json()) as {
+          ackOpIds: string[];
+          snapshot: LocalStoreState['snapshot'];
+        };
+        const ackSet = new Set(data.ackOpIds || []);
+        updateLocalState((prev) => {
+          const remaining = prev.pendingQueue.filter((op) => !ackSet.has(op.opId));
+          const mergedSnapshot = applyOperationsLocally(data.snapshot, remaining);
+          return {
+            ...prev,
+            snapshot: mergedSnapshot,
+            pendingQueue: remaining,
+            lastSyncedAt: Date.now(),
+          };
+        });
+        setPublicGroups(data.snapshot.groups);
+        setNeedsReauthToSync(false);
+      } else {
+        const res = await fetch('/api/data', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.status === 401) {
+          tokenRef.current = '';
+          setNeedsReauthToSync(true);
+          return;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as { snapshot: LocalStoreState['snapshot'] };
+          updateLocalState((prev) => {
+            const mergedSnapshot = applyOperationsLocally(
+              data.snapshot,
+              prev.pendingQueue
+            );
+            return {
+              ...prev,
+              snapshot: mergedSnapshot,
+              lastSyncedAt: Date.now(),
+            };
+          });
+          setPublicGroups(data.snapshot.groups);
+        }
+      }
+    } catch {
+      setSyncError('تعذر الاتصال بالإدارة، التعديلات محفوظة محلياً.');
+    } finally {
+      syncingRef.current = false;
+      setIsSyncing(false);
+    }
+  }, [updateLocalState]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      fetchAuthStatus();
+      syncWithServer();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    const handleVisibilityRefresh = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine && tokenRef.current) {
+        syncWithServer();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibilityRefresh);
+    };
+  }, [fetchAuthStatus, syncWithServer]);
+
+  // Periodic background sync when signed in and online
+  useEffect(() => {
+    if (!currentUser || !isOnline) return;
+    const interval = window.setInterval(() => {
+      syncWithServer();
+    }, 15000);
+    return () => window.clearInterval(interval);
+  }, [currentUser, isOnline, syncWithServer]);
+
+  // Pull latest synced teacher additions immediately when opening Reports
+  useEffect(() => {
+    if (currentUser && activeTab === 'reports' && isOnline && tokenRef.current) {
+      syncWithServer();
+    }
+  }, [currentUser, activeTab, isOnline, syncWithServer]);
+
+  const handleSetupAdmin = async (password: string) => {
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      if (navigator.onLine && serverAvailableRef.current) {
+        try {
+          const res = await fetch('/api/auth/setup-admin', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password }),
+          });
+          if (isJsonResponse(res)) {
+            const data = await res.json();
+            if (!res.ok) {
+              setAuthError(data.error || 'تعذر حفظ كلمة المرور.');
+              return;
+            }
+            tokenRef.current = data.token;
+            setAdminConfigured(true);
+            setCurrentUser(data.user);
+            setActiveTab('daily');
+            updateLocalState((prev) => ({
+              ...prev,
+              snapshot: applyOperationsLocally(data.snapshot, prev.pendingQueue),
+              offlineVerifiers: {
+                ...prev.offlineVerifiers,
+                [data.offlineVerifier.roleKey]: data.offlineVerifier,
+              },
+              lastSyncedAt: Date.now(),
+            }));
+            setPublicGroups(data.snapshot.groups);
+            return;
+          }
+        } catch {
+          // Fall back to standalone local setup if server is absent (e.g. Netlify static hosting)
+        }
+      }
+
+      setServerAvailable(false);
+      serverAvailableRef.current = false;
+      const user: AuthUser = { role: 'admin', name: 'الإدارة العامة' };
+      const verifier = await createOfflineVerifier('admin', password, user);
+      const seed = createDefaultSeedSnapshot();
+      const baseSnap =
+        localStateRef.current.snapshot.groups.length > 0
+          ? localStateRef.current.snapshot
+          : seed;
+      const nextSnap = applyOperationsLocally(baseSnap, localStateRef.current.pendingQueue);
+      tokenRef.current = '';
+      currentUserRef.current = user;
+      setAdminConfigured(true);
+      setCurrentUser(user);
+      setActiveTab('daily');
+      updateLocalState((prev) => ({
+        ...prev,
+        snapshot: nextSnap,
+        offlineVerifiers: {
+          ...prev.offlineVerifiers,
+          admin: verifier,
+        },
+        lastSyncedAt: Date.now(),
+      }));
+      setPublicGroups(nextSnap.groups);
+    } catch {
+      setAuthError('تعذر حفظ كلمة المرور محلياً.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogin = async (role: string, password: string) => {
+    setAuthLoading(true);
+    setAuthError('');
+
+    if (navigator.onLine && serverAvailableRef.current) {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role, password }),
+        });
+        if (isJsonResponse(res)) {
+          const data = await res.json();
+          if (!res.ok) {
+            setAuthError(data.error || 'بيانات الدخول غير صحيحة.');
+            setAuthLoading(false);
+            return;
+          }
+          tokenRef.current = data.token;
+          currentUserRef.current = data.user;
+          setCurrentUser(data.user);
+          setActiveTab('daily');
+          setNeedsReauthToSync(false);
+          updateLocalState((prev) => ({
+            ...prev,
+            snapshot: applyOperationsLocally(data.snapshot, prev.pendingQueue),
+            offlineVerifiers: {
+              ...prev.offlineVerifiers,
+              [data.offlineVerifier.roleKey]: data.offlineVerifier,
+            },
+            lastSyncedAt: Date.now(),
+          }));
+          setPublicGroups(data.snapshot.groups);
+          setAuthLoading(false);
+          const hasEligible = localStateRef.current.pendingQueue.some((op) =>
+            canUserSyncOp(op, data.user)
+          );
+          if (hasEligible) {
+            setTimeout(() => syncWithServer(), 50);
+          }
+          return;
+        } else {
+          setServerAvailable(false);
+          serverAvailableRef.current = false;
+        }
+      } catch {
+        setServerAvailable(false);
+        serverAvailableRef.current = false;
+      }
+    }
+
+    const verifier = localStateRef.current.offlineVerifiers[role];
+    const ok = await verifyOfflinePassword(password, verifier);
+    if (ok && verifier) {
+      tokenRef.current = '';
+      currentUserRef.current = verifier.user;
+      setCurrentUser(verifier.user);
+      setActiveTab('daily');
+      setAuthError('');
+      if (serverAvailableRef.current && navigator.onLine && localStateRef.current.pendingQueue.length > 0) {
+        setNeedsReauthToSync(true);
+      }
+    } else if (verifier) {
+      setAuthError('كلمة المرور غير صحيحة.');
+    } else if (!serverAvailableRef.current) {
+      if (role === 'admin') {
+        setAdminConfigured(false);
+        setAuthError('لم يتم إعداد كلمة مرور الإدارة على هذا المتصفح بعد، يرجى إنشاؤها أدناه.');
+      } else {
+        setAuthError('لم يتم تعيين كلمة مرور لهذا الفوج على هذا الجهاز بعد.');
+      }
+    } else {
+      setAuthError(
+        'أنت غير متصل بالإنترنت، يرجى تسجيل الدخول مرة واحدة أثناء الاتصال لتفعيل العمل دون اتصال.'
+      );
+    }
+    setAuthLoading(false);
+  };
+
+  const handleParentLogin = async (guardianName: string, phone: string) => {
+    setAuthLoading(true);
+    setAuthError('');
+
+    if (navigator.onLine && serverAvailableRef.current) {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: 'parent', guardianName, phone }),
+        });
+        if (isJsonResponse(res)) {
+          const data = await res.json();
+          if (!res.ok) {
+            setAuthError(data.error || 'لم يتم العثور على طلاب مسجلين بهذا الاسم ورقم الهاتف.');
+            setAuthLoading(false);
+            return;
+          }
+          tokenRef.current = data.token;
+          currentUserRef.current = data.user;
+          setCurrentUser(data.user);
+          setNeedsReauthToSync(false);
+          updateLocalState((prev) => ({
+            ...prev,
+            snapshot: applyOperationsLocally(data.snapshot, prev.pendingQueue),
+            lastSyncedAt: Date.now(),
+          }));
+          setAuthLoading(false);
+          return;
+        } else {
+          setServerAvailable(false);
+          serverAvailableRef.current = false;
+        }
+      } catch {
+        setServerAvailable(false);
+        serverAvailableRef.current = false;
+      }
+    }
+
+    const matched = localStateRef.current.snapshot.students.filter((s) =>
+      isGuardianMatch(s, guardianName, phone)
+    );
+    if (matched.length === 0) {
+      setAuthError('لم يتم العثور على طلاب مسجلين بهذا الاسم ورقم الهاتف.');
+      setAuthLoading(false);
+      return;
+    }
+
+    const parentUser: AuthUser = {
+      role: 'parent',
+      name: matched[0].guardian || guardianName,
+      parentPhone: phone,
+      studentIds: matched.map((s) => s.id),
+    };
+    tokenRef.current = '';
+    currentUserRef.current = parentUser;
+    setCurrentUser(parentUser);
+    setAuthError('');
+    setAuthLoading(false);
+  };
+
+  const handleReauthAndSync = async () => {
+    if (!currentUser || !reauthPassword.trim()) return;
+    const roleKey =
+      currentUser.role === 'admin' ? 'admin' : currentUser.groupId || '';
+    await handleLogin(roleKey, reauthPassword.trim());
+    setReauthPassword('');
+  };
+
+  const handleLogout = () => {
+    saveLocalState(localStateRef.current);
+    tokenRef.current = '';
+    setCurrentUser(null);
+    setNeedsReauthToSync(false);
+    setAuthError('');
+    setMobileMenuOpen(false);
+    fetchAuthStatus();
+  };
+
+  const enqueueOperation = useCallback(
+    (type: SyncOperationType, payload: Record<string, unknown>) => {
+      if (!currentUser) return;
+      const op: SyncOperation = {
+        opId: `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
+        type,
+        createdAt: Date.now(),
+        actorName: currentUser.name,
+        actorRoleKey:
+          currentUser.role === 'admin' ? 'admin' : currentUser.groupId || '',
+        payload,
+      };
+      updateLocalState((prev) => ({
+        ...prev,
+        snapshot: applyOperationsLocally(prev.snapshot, [op]),
+        pendingQueue: serverAvailableRef.current ? [...prev.pendingQueue, op] : prev.pendingQueue,
+      }));
+      if (serverAvailableRef.current && navigator.onLine && tokenRef.current) {
+        setTimeout(() => syncWithServer(), 80);
+      }
+    },
+    [currentUser, syncWithServer, updateLocalState]
+  );
+
+  const handleUpdateDraft = useCallback(
+    (key: string, draft: DailyDraft | null) => {
+      updateLocalState((prev) => {
+        const nextDrafts = { ...prev.dailyDrafts };
+        if (draft) nextDrafts[key] = draft;
+        else delete nextDrafts[key];
+        return { ...prev, dailyDrafts: nextDrafts };
+      });
+    },
+    [updateLocalState]
+  );
+
+  const handleSaveRecord = useCallback(
+    (record: DailyRecord) => {
+      enqueueOperation('UPSERT_RECORD', record as unknown as Record<string, unknown>);
+    },
+    [enqueueOperation]
+  );
+
+  const handleUpdateRevisionDraft = useCallback(
+    (key: string, draft: RevisionDraft | null) => {
+      updateLocalState((prev) => {
+        const nextDrafts = { ...prev.revisionDrafts };
+        if (draft) nextDrafts[key] = draft;
+        else delete nextDrafts[key];
+        return { ...prev, revisionDrafts: nextDrafts };
+      });
+    },
+    [updateLocalState]
+  );
+
+  const handleSaveRevision = useCallback(
+    (revision: RevisionRecord) => {
+      enqueueOperation('UPSERT_REVISION', revision as unknown as Record<string, unknown>);
+    },
+    [enqueueOperation]
+  );
+
+  const handleSaveStudent = useCallback(
+    (student: Student) => {
+      if (!currentUser) return;
+      if (currentUser.role === 'group') {
+        const existing = localStateRef.current.snapshot.students.find(
+          (s) => s.id === student.id
+        );
+        if (!existing || existing.groupId !== currentUser.groupId) return;
+        enqueueOperation('UPSERT_STUDENT', {
+          ...student,
+          groupId: currentUser.groupId,
+        } as unknown as Record<string, unknown>);
+        return;
+      }
+      enqueueOperation('UPSERT_STUDENT', student as unknown as Record<string, unknown>);
+    },
+    [currentUser, enqueueOperation]
+  );
+
+  const handleDeleteStudent = useCallback(
+    (studentId: string) => {
+      if (currentUser?.role !== 'admin') return;
+      enqueueOperation('DELETE_STUDENT', { id: studentId });
+    },
+    [currentUser, enqueueOperation]
+  );
+
+  const handleSaveGroup = useCallback(
+    (group: {
+      id: string;
+      name: string;
+      teacher: string;
+      newPassword?: string;
+      hasPasscode?: boolean;
+    }) => {
+      if (currentUser?.role !== 'admin') return;
+      enqueueOperation('UPSERT_GROUP', group);
+      if (group.newPassword && group.newPassword.trim()) {
+        const user: AuthUser = { role: 'group', groupId: group.id, name: group.name };
+        createOfflineVerifier(group.id, group.newPassword.trim(), user).then((verifier) => {
+          updateLocalState((prev) => ({
+            ...prev,
+            offlineVerifiers: {
+              ...prev.offlineVerifiers,
+              [group.id]: verifier,
+            },
+          }));
+        });
+      }
+    },
+    [currentUser, enqueueOperation, updateLocalState]
+  );
+
+  const handleDeleteGroup = useCallback(
+    (groupId: string) => {
+      if (currentUser?.role !== 'admin') return;
+      enqueueOperation('DELETE_GROUP', { id: groupId });
+    },
+    [currentUser, enqueueOperation]
+  );
+
+  const handleChangeAdminPassword = async (newPassword: string) => {
+    if (!serverAvailableRef.current) {
+      const trimmed = newPassword.trim();
+      if (trimmed.length < 4) {
+        return { ok: false, error: 'يرجى اختيار كلمة مرور لا تقل عن 4 أحرف.' };
+      }
+      const user: AuthUser = { role: 'admin', name: 'الإدارة العامة' };
+      const verifier = await createOfflineVerifier('admin', trimmed, user);
+      updateLocalState((prev) => ({
+        ...prev,
+        offlineVerifiers: {
+          ...prev.offlineVerifiers,
+          admin: verifier,
+        },
+      }));
+      return { ok: true };
+    }
+    if (!tokenRef.current) {
+      return { ok: false, error: 'يرجى تسجيل الدخول أثناء الاتصال بالإنترنت.' };
+    }
+    try {
+      const res = await fetch('/api/auth/change-admin-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenRef.current}`,
+        },
+        body: JSON.stringify({ newPassword }),
+      });
+      const data = await res.json();
+      if (!res.ok) return { ok: false, error: data.error || 'فشل التحديث.' };
+      if (data.offlineVerifier) {
+        updateLocalState((prev) => ({
+          ...prev,
+          offlineVerifiers: {
+            ...prev.offlineVerifiers,
+            [data.offlineVerifier.roleKey]: data.offlineVerifier,
+          },
+        }));
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleExportBackup = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      groups: localState.snapshot.groups,
+      students: localState.snapshot.students,
+      records: localState.snapshot.records,
+      revisions: localState.snapshot.revisions,
+    };
+    const dataStr =
+      'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(payload, null, 2));
+    const anchor = document.createElement('a');
+    anchor.setAttribute('href', dataStr);
+    anchor.setAttribute(
+      'download',
+      `نسخة_مسجد_بلال_${new Date().toISOString().split('T')[0]}.json`
+    );
+    anchor.click();
+  };
+
+  const handleImportBackup = async (data: unknown) => {
+    if (!serverAvailableRef.current) {
+      const parsed = data as Partial<LocalStoreState['snapshot']>;
+      if (!parsed || !Array.isArray(parsed.groups) || !Array.isArray(parsed.students)) {
+        return { ok: false, error: 'ملف النسخة الاحتياطية غير صالح.' };
+      }
+      const nextSnap: LocalStoreState['snapshot'] = {
+        groups: parsed.groups,
+        students: parsed.students,
+        records: Array.isArray(parsed.records) ? parsed.records : [],
+        revisions: Array.isArray(parsed.revisions) ? parsed.revisions : [],
+        syncLogs: Array.isArray(parsed.syncLogs) ? parsed.syncLogs : [],
+        serverTime: Date.now(),
+      };
+      updateLocalState((prev) => ({
+        ...prev,
+        snapshot: nextSnap,
+        lastSyncedAt: Date.now(),
+      }));
+      setPublicGroups(nextSnap.groups);
+      return { ok: true };
+    }
+    if (!tokenRef.current || !navigator.onLine) {
+      return { ok: false, error: 'يتطلب استيراد النسخة الاحتياطية الاتصال بالخادم.' };
+    }
+    try {
+      const res = await fetch('/api/import', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenRef.current}`,
+        },
+        body: JSON.stringify({ data }),
+      });
+      const json = await res.json();
+      if (!res.ok) return { ok: false, error: json.error || 'ملف غير صالح.' };
+      updateLocalState((prev) => ({
+        ...prev,
+        snapshot: json.snapshot,
+        lastSyncedAt: Date.now(),
+      }));
+      setPublicGroups(json.snapshot.groups);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleDownloadSourceCode = async () => {
+    if (!tokenRef.current || !navigator.onLine) {
+      return { ok: false, error: 'يتطلب تنزيل الكود المصدري الاتصال بالخادم.' };
+    }
+    try {
+      const res = await fetch('/api/admin/download-source', {
+        headers: { Authorization: `Bearer ${tokenRef.current}` },
+      });
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        return { ok: false, error: (json as { error?: string }).error || 'تعذر تنزيل الكود المصدري.' };
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `mosque-bilal-source-code_${new Date().toISOString().split('T')[0]}.zip`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  if (!currentUser) {
+    return (
+      <LoginView
+        adminConfigured={adminConfigured}
+        groups={publicGroups.length > 0 ? publicGroups : localState.snapshot.groups}
+        isOnline={isOnline}
+        serverAvailable={serverAvailable}
+        pendingCount={localState.pendingQueue.length}
+        cachedRoleKeys={Object.keys(localState.offlineVerifiers)}
+        loading={authLoading}
+        errorMsg={authError}
+        onSetupAdmin={handleSetupAdmin}
+        onLogin={handleLogin}
+        onParentLogin={handleParentLogin}
+      />
+    );
+  }
+
+  if (currentUser.role === 'parent') {
+    const parentIdSet = new Set(currentUser.studentIds || []);
+    const parentStudents = localState.snapshot.students.filter((s) =>
+      parentIdSet.size > 0
+        ? parentIdSet.has(s.id)
+        : isGuardianMatch(s, currentUser.name, currentUser.parentPhone || '')
+    );
+    const matchedStudentIds = new Set(parentStudents.map((s) => s.id));
+    return (
+      <ParentPortalView
+        currentUser={currentUser}
+        groups={localState.snapshot.groups}
+        students={parentStudents}
+        records={localState.snapshot.records.filter((r) => matchedStudentIds.has(r.studentId))}
+        revisions={localState.snapshot.revisions.filter((r) => matchedStudentIds.has(r.studentId))}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  const isAdmin = currentUser.role === 'admin';
+  const scopedGroups = isAdmin
+    ? localState.snapshot.groups
+    : localState.snapshot.groups.filter((g) => g.id === currentUser.groupId);
+  const scopedStudents = isAdmin
+    ? localState.snapshot.students
+    : localState.snapshot.students.filter((s) => s.groupId === currentUser.groupId);
+  const scopedRecords = isAdmin
+    ? localState.snapshot.records
+    : localState.snapshot.records.filter((r) => r.groupId === currentUser.groupId);
+  const scopedRevisions = isAdmin
+    ? localState.snapshot.revisions
+    : localState.snapshot.revisions.filter((r) => r.groupId === currentUser.groupId);
+
+  const navItems: Array<{
+    key: TabKey;
+    label: string;
+    icon: typeof BookOpen;
+    adminOnly?: boolean;
+  }> = [
+    { key: 'daily', label: 'المتابعة اليومية', icon: BookOpen },
+    { key: 'attendance', label: 'الحضور', icon: UserCheck },
+    { key: 'revision', label: 'المراجعة', icon: BookMarked },
+    {
+      key: 'reports',
+      label: isAdmin ? 'تقارير جميع الأفواج' : 'تقارير الفوج',
+      icon: BarChart3,
+    },
+    { key: 'mutun', label: 'المتون العلمية', icon: BookText },
+    { key: 'students', label: 'إدارة وتسجيل الطلاب', icon: Users, adminOnly: true },
+    { key: 'groups', label: 'إدارة الأفواج والإعدادات', icon: Building2, adminOnly: true },
+  ];
+
+  const visibleNavItems = navItems.filter((item) => !item.adminOnly || isAdmin);
+  const safeActiveTab: TabKey =
+    !isAdmin && (activeTab === 'students' || activeTab === 'groups') ? 'daily' : activeTab;
+
+  const pendingCount = localState.pendingQueue.filter((op) =>
+    canUserSyncOp(op, currentUser)
+  ).length;
+
+  const mobileQuickTabs = visibleNavItems.slice(0, 4);
+
+  return (
+    <div className="min-h-screen bg-[#f6f8f7] text-slate-900 flex flex-col">
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30 no-print">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 xl:flex-initial">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              aria-label="فتح القائمة"
+              className="lg:hidden p-2 rounded-lg text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+            <span className="font-mosque text-lg sm:text-2xl font-bold text-[#0b4f35] truncate">
+              مسجد بلال بن رباح
+            </span>
+          </div>
+
+          <nav className="hidden xl:flex items-center gap-5 text-sm font-semibold text-slate-600">
+            {visibleNavItems.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setActiveTab(item.key)}
+                className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  safeActiveTab === item.key
+                    ? 'text-[#0b4f35] border-b-2 border-[#0b4f35]'
+                    : 'hover:text-slate-900'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <PWAInstallButton />
+
+            <button
+              type="button"
+              onClick={() => syncWithServer()}
+              disabled={!serverAvailable || !isOnline || isSyncing}
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                pendingCount > 0
+                  ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+              title={
+                serverAvailable
+                  ? 'إرسال واستقبال البيانات مع الإدارة'
+                  : 'البيانات محفوظة محلياً على هذا الجهاز'
+              }
+            >
+              {isSyncing ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#0b4f35] shrink-0" />
+              ) : !serverAvailable || isOnline ? (
+                <Wifi className="w-3.5 h-3.5 text-[#0b4f35] shrink-0" />
+              ) : (
+                <WifiOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+              )}
+              <span className="tabular-nums hidden sm:inline">
+                {!serverAvailable
+                  ? 'محفوظ محلياً'
+                  : isSyncing
+                  ? 'جاري المزامنة...'
+                  : pendingCount > 0
+                  ? `بانتظار الإرسال (${pendingCount})`
+                  : isOnline
+                  ? 'متزامن'
+                  : 'دون اتصال'}
+              </span>
+              <span className="tabular-nums sm:hidden">
+                {isSyncing
+                  ? 'مزامنة...'
+                  : pendingCount > 0
+                  ? `إرسال (${pendingCount})`
+                  : isOnline
+                  ? 'متصل'
+                  : 'دون نت'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 sm:py-2 bg-[#0b4f35] hover:bg-[#0f6b48] text-white text-xs font-bold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span>خروج</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div className="max-w-[1440px] w-full mx-auto flex-1 flex relative">
+        {mobileMenuOpen && (
+          <div
+            className="fixed inset-0 top-14 sm:top-16 bg-slate-900/40 z-30 lg:hidden no-print"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+        )}
+
+        <aside
+          className={`no-print bg-white border-l border-slate-200 w-64 shrink-0 p-4 flex-col justify-between overflow-y-auto pb-safe ${
+            mobileMenuOpen
+              ? 'fixed inset-y-0 right-0 top-14 sm:top-16 z-40 flex shadow-xl'
+              : 'hidden lg:flex'
+          }`}
+        >
+          <div className="space-y-6">
+            <div className="px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="text-xs text-slate-500">الحساب الحالي</div>
+              <div className="text-sm font-bold text-slate-900 mt-0.5 truncate">
+                {currentUser.name}
+              </div>
+              <div className="text-xs text-slate-500 mt-1 tabular-nums">
+                {localState.lastSyncedAt
+                  ? `آخر مزامنة: ${new Date(localState.lastSyncedAt).toLocaleTimeString('ar-DZ', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}`
+                  : 'محفوظ محلياً'}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              {visibleNavItems.map((item) => {
+                const Icon = item.icon;
+                const active = safeActiveTab === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.key);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-[#0b4f35] text-white'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-slate-100 text-xs text-slate-500 leading-relaxed">
+            تُحفظ الإضافات تلقائياً عند الخروج وتُبعث للإدارة عند توفر الإنترنت.
+          </div>
+        </aside>
+
+        <main className="flex-1 min-w-0 p-3 sm:p-6 lg:p-8 pb-24 lg:pb-8 space-y-5">
+          {needsReauthToSync && isOnline && pendingCount > 0 && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print">
+              <div className="text-sm text-amber-900">
+                <span className="font-bold">اتصلت بالإنترنت الآن: </span>
+                <span className="tabular-nums">
+                  يوجد {pendingCount} تعديلات محفوظة من جلسة سابقة. أدخل كلمة المرور لإرسالها للإدارة.
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+                <input
+                  type="password"
+                  value={reauthPassword}
+                  onChange={(e) => setReauthPassword(e.target.value)}
+                  placeholder="كلمة المرور..."
+                  className="px-3 py-1.5 border border-amber-300 rounded-lg text-sm bg-white flex-1 min-w-0 sm:w-40 focus:outline-none focus:border-[#0b4f35]"
+                />
+                <button
+                  type="button"
+                  onClick={handleReauthAndSync}
+                  className="px-4 py-1.5 bg-[#0b4f35] text-white font-bold rounded-lg text-sm cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  إرسال الآن
+                </button>
+              </div>
+            </div>
+          )}
+
+          {syncError && (
+            <div className="bg-slate-100 border border-slate-200 rounded-lg px-4 py-2.5 text-xs font-semibold text-slate-700 no-print">
+              {syncError}
+            </div>
+          )}
+
+          {safeActiveTab === 'attendance' && (
+            <AttendanceView
+              currentUser={currentUser}
+              groups={scopedGroups}
+              students={scopedStudents}
+              records={scopedRecords}
+              onSaveRecord={handleSaveRecord}
+            />
+          )}
+
+          {safeActiveTab === 'daily' && (
+            <DailyEvaluationView
+              currentUser={currentUser}
+              groups={scopedGroups}
+              students={scopedStudents}
+              records={scopedRecords}
+              revisions={scopedRevisions}
+              dailyDrafts={localState.dailyDrafts}
+              isOnline={isOnline}
+              onUpdateDraft={handleUpdateDraft}
+              onSaveRecord={handleSaveRecord}
+              onSaveRevision={handleSaveRevision}
+              onEditStudentProfile={(st) => {
+                setEditingStudent(st);
+                setProfileModalOpen(true);
+              }}
+            />
+          )}
+
+          {safeActiveTab === 'revision' && (
+            <RevisionView
+              currentUser={currentUser}
+              groups={scopedGroups}
+              students={scopedStudents}
+              revisions={scopedRevisions}
+              revisionDrafts={localState.revisionDrafts}
+              isOnline={isOnline}
+              onUpdateDraft={handleUpdateRevisionDraft}
+              onSaveRevision={handleSaveRevision}
+              onEditStudentProfile={(st) => {
+                setEditingStudent(st);
+                setProfileModalOpen(true);
+              }}
+            />
+          )}
+
+          {safeActiveTab === 'reports' && (
+            <ReportsView
+              currentUser={currentUser}
+              groups={scopedGroups}
+              students={scopedStudents}
+              records={scopedRecords}
+              revisions={scopedRevisions}
+              syncLogs={isAdmin ? localState.snapshot.syncLogs : []}
+              isOnline={isOnline}
+              isSyncing={isSyncing}
+              onRefreshSync={() => syncWithServer()}
+              onEditStudentProfile={(st) => {
+                setEditingStudent(st);
+                setProfileModalOpen(true);
+              }}
+            />
+          )}
+
+          {safeActiveTab === 'mutun' && <MutunView />}
+
+          {safeActiveTab === 'students' && isAdmin && (
+            <StudentsView
+              groups={scopedGroups}
+              students={scopedStudents}
+              onAddStudent={() => {
+                setEditingStudent(null);
+                setProfileModalOpen(true);
+              }}
+              onEditStudent={(st) => {
+                setEditingStudent(st);
+                setProfileModalOpen(true);
+              }}
+              onDeleteStudent={handleDeleteStudent}
+            />
+          )}
+
+          {safeActiveTab === 'groups' && isAdmin && (
+            <GroupsSettingsView
+              groups={scopedGroups}
+              students={scopedStudents}
+              isOnline={isOnline}
+              onSaveGroup={handleSaveGroup}
+              onDeleteGroup={handleDeleteGroup}
+              onChangeAdminPassword={handleChangeAdminPassword}
+              onExportBackup={handleExportBackup}
+              onImportBackup={handleImportBackup}
+              onDownloadSourceCode={handleDownloadSourceCode}
+            />
+          )}
+        </main>
+      </div>
+
+      <nav
+        aria-label="التنقل السريع للهاتف"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 pb-safe no-print"
+      >
+        <div
+          className={`grid ${
+            isAdmin ? 'grid-cols-5' : 'grid-cols-4'
+          } max-w-[640px] mx-auto`}
+        >
+          {mobileQuickTabs.map((item) => {
+            const Icon = item.icon;
+            const active = safeActiveTab === item.key;
+            const shortLabel =
+              item.key === 'daily'
+                ? 'المتابعة'
+                : item.key === 'revision'
+                ? 'المراجعة'
+                : item.key === 'reports'
+                ? 'التقارير'
+                : 'المتون';
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.key);
+                  setMobileMenuOpen(false);
+                }}
+                className={`flex flex-col items-center justify-center gap-1 py-2.5 px-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                  active ? 'text-[#0b4f35]' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate max-w-full">{shortLabel}</span>
+              </button>
+            );
+          })}
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className={`flex flex-col items-center justify-center gap-1 py-2.5 px-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                safeActiveTab === 'students' || safeActiveTab === 'groups' || mobileMenuOpen
+                  ? 'text-[#0b4f35]'
+                  : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Menu className="w-4 h-4 shrink-0" />
+              <span>الإدارة</span>
+            </button>
+          )}
+        </div>
+      </nav>
+
+      <StudentProfileModal
+        isOpen={profileModalOpen && (isAdmin || editingStudent !== null)}
+        student={editingStudent}
+        groups={scopedGroups}
+        currentUser={currentUser}
+        onClose={() => {
+          setProfileModalOpen(false);
+          setEditingStudent(null);
+        }}
+        onSave={handleSaveStudent}
+      />
+    </div>
+  );
+}
