@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Copy, Edit3, MessageCircle, Printer, RefreshCw, Send, X } from 'lucide-react';
+import { Copy, Edit3, MessageCircle, Printer, RefreshCw, Send, Trash2, X } from 'lucide-react';
 import type {
   AuthUser,
   BehaviorStatus,
@@ -36,6 +36,7 @@ interface ReportsViewProps {
   isOnline?: boolean;
   isSyncing?: boolean;
   onRefreshSync?: () => void;
+  onDeleteRecordsRange?: (fromDate: string, toDate: string, groupId: string) => void;
   onEditStudentProfile: (student: Student) => void;
 }
 
@@ -61,6 +62,7 @@ export function ReportsView({
   isOnline = true,
   isSyncing = false,
   onRefreshSync,
+  onDeleteRecordsRange,
   onEditStudentProfile,
 }: ReportsViewProps) {
   const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
@@ -72,6 +74,8 @@ export function ReportsView({
   );
   const [studentFilter, setStudentFilter] = useState<string>('all');
   const [copiedId, setCopiedId] = useState('');
+  const [confirmDeleteRange, setConfirmDeleteRange] = useState(false);
+  const [deletedRangeMsg, setDeletedRangeMsg] = useState('');
 
   const isAdmin = currentUser.role === 'admin';
   const effectiveGroup = isAdmin ? groupFilter : currentUser.groupId || '__none__';
@@ -438,8 +442,51 @@ export function ReportsView({
               <Printer className="w-4 h-4" />
               <span>طباعة / حفظ PDF</span>
             </button>
+
+            {isAdmin && onDeleteRecordsRange && (
+              confirmDeleteRange ? (
+                <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                  <span className="text-xs font-bold text-red-800">
+                    حذف تقارير ({startDate} ← {endDate})؟
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeleteRecordsRange(startDate, endDate, groupFilter);
+                      setConfirmDeleteRange(false);
+                      setDeletedRangeMsg(`تم حذف تقارير الفترة (${startDate} إلى ${endDate}).`);
+                      window.setTimeout(() => setDeletedRangeMsg(''), 3500);
+                    }}
+                    className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold cursor-pointer"
+                  >
+                    تأكيد الحذف
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteRange(false)}
+                    className="px-2 py-1 border border-slate-300 bg-white text-slate-700 rounded text-xs font-semibold cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteRange(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-bold rounded-lg text-sm cursor-pointer whitespace-nowrap"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>حذف تقارير هذه الفترة</span>
+                </button>
+              )
+            )}
           </div>
         </div>
+        {deletedRangeMsg && (
+          <p className="mt-3 text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+            {deletedRangeMsg}
+          </p>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 pt-5">
           <div>

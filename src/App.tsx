@@ -118,6 +118,16 @@ function isJsonResponse(res: Response): boolean {
   return ct.toLowerCase().includes('application/json');
 }
 
+function isSeedOnlySnapshot(snap: AppSnapshot): boolean {
+  const groups = snap.groups || [];
+  const students = snap.students || [];
+  const records = snap.records || [];
+  const revisions = snap.revisions || [];
+  if (records.length > 0 || revisions.length > 0) return false;
+  if (groups.length !== 2 || groups[0]?.id !== 'g1' || groups[1]?.id !== 'g2') return false;
+  return students.every((s) => s.id === 's1' || s.id === 's2' || s.id === 's3');
+}
+
 function canUserSyncOp(op: SyncOperation, user: AuthUser | null): boolean {
   if (!user) return false;
   if (user.role === 'admin') return true;
@@ -256,16 +266,30 @@ export default function App() {
       }
 
       if (Array.isArray(data.groups)) {
-        setPublicGroups(data.groups);
-        updateLocalState((prev) => {
-          if (prev.snapshot.groups.length === 0) {
-            return {
-              ...prev,
-              snapshot: { ...prev.snapshot, groups: data.groups },
-            };
-          }
-          return prev;
-        });
+        const localSnap = localStateRef.current.snapshot;
+        const serverIsDefaultOnly =
+          !data.adminConfigured &&
+          data.groups.length === 2 &&
+          data.groups[0]?.id === 'g1' &&
+          data.groups[1]?.id === 'g2';
+        if (
+          serverIsDefaultOnly &&
+          localSnap.groups.length > 0 &&
+          !isSeedOnlySnapshot(localSnap)
+        ) {
+          setPublicGroups(localSnap.groups);
+        } else {
+          setPublicGroups(data.groups);
+          updateLocalState((prev) => {
+            if (prev.snapshot.groups.length === 0) {
+              return {
+                ...prev,
+                snapshot: { ...prev.snapshot, groups: data.groups },
+              };
+            }
+            return prev;
+          });
+        }
       }
     } catch {
       // Network error / offline — do NOT mark as static host
@@ -370,18 +394,36 @@ export default function App() {
         }
         if (res.ok) {
           const data = (await res.json()) as { snapshot: LocalStoreState['snapshot'] };
-          updateLocalState((prev) => {
-            const mergedSnapshot = applyOperationsLocally(
-              data.snapshot,
-              prev.pendingQueue
-            );
-            return {
-              ...prev,
-              snapshot: mergedSnapshot,
-              lastSyncedAt: Date.now(),
-            };
-          });
-          setPublicGroups(data.snapshot.groups);
+          const localSnap = localStateRef.current.snapshot;
+          if (
+            activeUser?.role === 'admin' &&
+            isSeedOnlySnapshot(data.snapshot) &&
+            localSnap.groups.length > 0 &&
+            !isSeedOnlySnapshot(localSnap)
+          ) {
+            // Protect real local data from being overwritten by an empty/reset server seed
+            await fetch('/api/import', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ data: localSnap }),
+            }).catch(() => {});
+          } else {
+            updateLocalState((prev) => {
+              const mergedSnapshot = applyOperationsLocally(
+                data.snapshot,
+                prev.pendingQueue
+              );
+              return {
+                ...prev,
+                snapshot: mergedSnapshot,
+                lastSyncedAt: Date.now(),
+              };
+            });
+            setPublicGroups(data.snapshot.groups);
+          }
         }
       }
     } catch {
@@ -571,16 +613,42 @@ export default function App() {
           setCurrentUser(data.user);
           setActiveTab('daily');
           setNeedsReauthToSync(false);
-          updateLocalState((prev) => ({
-            ...prev,
-            snapshot: applyOperationsLocally(data.snapshot, prev.pendingQueue),
-            offlineVerifiers: {
-              ...prev.offlineVerifiers,
-              [data.offlineVerifier.roleKey]: data.offlineVerifier,
-            },
-            lastSyncedAt: Date.now(),
-          }));
-          setPublicGroups(data.snapshot.groups);
+          const localSnap = localStateRef.current.snapshot;
+          if (
+            data.user?.role === 'admin' &&
+            isSeedOnlySnapshot(data.snapshot) &&
+            localSnap.groups.length > 0 &&
+            !isSeedOnlySnapshot(localSnap)
+          ) {
+            await fetch('/api/import', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${data.token}`,
+              },
+              body: JSON.stringify({ data: localSnap }),
+            }).catch(() => {});
+            updateLocalState((prev) => ({
+              ...prev,
+              offlineVerifiers: {
+                ...prev.offlineVerifiers,
+                [data.offlineVerifier.roleKey]: data.offlineVerifier,
+              },
+              lastSyncedAt: Date.now(),
+            }));
+            setPublicGroups(localSnap.groups);
+          } else {
+            updateLocalState((prev) => ({
+              ...prev,
+              snapshot: applyOperationsLocally(data.snapshot, prev.pendingQueue),
+              offlineVerifiers: {
+                ...prev.offlineVerifiers,
+                [data.offlineVerifier.roleKey]: data.offlineVerifier,
+              },
+              lastSyncedAt: Date.now(),
+            }));
+            setPublicGroups(data.snapshot.groups);
+          }
           setAuthLoading(false);
           const hasEligible = localStateRef.current.pendingQueue.some((op) =>
             canUserSyncOp(op, data.user)
@@ -828,6 +896,14 @@ export default function App() {
     [currentUser, enqueueOperation]
   );
 
+  const handleDeleteRecordsRange = useCallback(
+    (fromDate: string, toDate: string, groupId: string) => {
+      if (currentUser?.role !== 'admin') return;
+      enqueueOperation('DELETE_RECORDS_RANGE', { fromDate, toDate, groupId });
+    },
+    [currentUser, enqueueOperation]
+  );
+
   const handleSendParentNote = useCallback(
     (student: Student, message: string) => {
       if (!currentUser || !message.trim()) return;
@@ -1001,7 +1077,13 @@ export default function App() {
     return (
       <LoginView
         adminConfigured={adminConfigured}
-        groups={publicGroups.length > 0 ? publicGroups : localState.snapshot.groups}
+        groups={
+          localState.snapshot.groups.length > 0 && !isSeedOnlySnapshot(localState.snapshot)
+            ? localState.snapshot.groups
+            : publicGroups.length > 0
+            ? publicGroups
+            : localState.snapshot.groups
+        }
         isOnline={isOnline}
         serverAvailable={serverAvailable}
         pendingCount={localState.pendingQueue.length}
@@ -1393,6 +1475,7 @@ export default function App() {
               isOnline={isOnline}
               isSyncing={isSyncing}
               onRefreshSync={() => syncWithServer()}
+              onDeleteRecordsRange={isAdmin ? handleDeleteRecordsRange : undefined}
               onEditStudentProfile={(st) => {
                 setEditingStudent(st);
                 setProfileModalOpen(true);

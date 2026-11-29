@@ -175,6 +175,28 @@ export function applyOperationsLocally(
       if (note && note.id && note.studentId && note.message && !parentNotes.some((n) => n.id === note.id)) {
         parentNotes = [note, ...parentNotes];
       }
+    } else if (op.type === 'DELETE_RECORDS_RANGE') {
+      const fromDate = String(p.fromDate || '');
+      const toDate = String(p.toDate || '');
+      const groupId = String(p.groupId || 'all');
+      if (fromDate && toDate) {
+        records = records.filter(
+          (r) =>
+            !(
+              r.date >= fromDate &&
+              r.date <= toDate &&
+              (groupId === 'all' || r.groupId === groupId)
+            )
+        );
+        revisions = revisions.filter(
+          (r) =>
+            !(
+              r.date >= fromDate &&
+              r.date <= toDate &&
+              (groupId === 'all' || r.groupId === groupId)
+            )
+        );
+      }
     }
   }
 

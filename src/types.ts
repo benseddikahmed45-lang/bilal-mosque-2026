@@ -126,7 +126,8 @@ export type SyncOperationType =
   | 'DELETE_STUDENT'
   | 'UPSERT_GROUP'
   | 'DELETE_GROUP'
-  | 'ADD_PARENT_NOTE';
+  | 'ADD_PARENT_NOTE'
+  | 'DELETE_RECORDS_RANGE';
 
 export interface SyncOperation {
   opId: string;

@@ -2,6 +2,7 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import dotenv from 'dotenv';
@@ -112,6 +113,19 @@ function ensureDataDir(): void {
   }
 }
 
+function normalizeLoadedDatabase(parsed: Partial<ServerDatabase>): ServerDatabase {
+  return {
+    adminPassHash: typeof parsed.adminPassHash === 'string' ? parsed.adminPassHash : null,
+    groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+    students: Array.isArray(parsed.students) ? parsed.students : [],
+    records: Array.isArray(parsed.records) ? parsed.records : [],
+    revisions: Array.isArray(parsed.revisions) ? parsed.revisions : [],
+    processedOpIds: Array.isArray(parsed.processedOpIds) ? parsed.processedOpIds.slice(-10000) : [],
+    syncLogs: Array.isArray(parsed.syncLogs) ? parsed.syncLogs.slice(-250) : [],
+    parentNotes: Array.isArray(parsed.parentNotes) ? parsed.parentNotes.slice(-2000) : [],
+  };
+}
+
 function loadDatabase(): ServerDatabase {
   ensureDataDir();
   if (!fs.existsSync(DB_FILE)) {
@@ -125,16 +139,7 @@ function loadDatabase(): ServerDatabase {
     if (!parsed || !Array.isArray(parsed.groups)) {
       throw new Error('Invalid DB structure');
     }
-    return {
-      adminPassHash: typeof parsed.adminPassHash === 'string' ? parsed.adminPassHash : null,
-      groups: parsed.groups,
-      students: Array.isArray(parsed.students) ? parsed.students : [],
-      records: Array.isArray(parsed.records) ? parsed.records : [],
-      revisions: Array.isArray(parsed.revisions) ? parsed.revisions : [],
-      processedOpIds: Array.isArray(parsed.processedOpIds) ? parsed.processedOpIds.slice(-10000) : [],
-      syncLogs: Array.isArray(parsed.syncLogs) ? parsed.syncLogs.slice(-250) : [],
-      parentNotes: Array.isArray(parsed.parentNotes) ? parsed.parentNotes.slice(-2000) : [],
-    };
+    return normalizeLoadedDatabase(parsed);
   } catch {
     const seed = createSeedDatabase();
     saveDatabase(seed);
@@ -142,11 +147,81 @@ function loadDatabase(): ServerDatabase {
   }
 }
 
+interface PgPool {
+  query: (text: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>;
+}
+
+const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+let pgPool: PgPool | null = null;
+let pgWriteChain: Promise<void> = Promise.resolve();
+
 function saveDatabase(data: ServerDatabase): void {
-  ensureDataDir();
-  const tmpFile = `${DB_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(data), 'utf8');
-  fs.renameSync(tmpFile, DB_FILE);
+  try {
+    ensureDataDir();
+    const tmpFile = `${DB_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(data), 'utf8');
+    fs.renameSync(tmpFile, DB_FILE);
+  } catch {
+    // Ignore local disk errors
+  }
+
+  if (pgPool) {
+    const json = JSON.stringify(data);
+    const now = Date.now();
+    const poolRef = pgPool;
+    pgWriteChain = pgWriteChain
+      .then(() =>
+        poolRef.query(
+          `INSERT INTO mosque_state (id, data, updated_at)
+           VALUES ('main', $1::jsonb, $2)
+           ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+          [json, now]
+        )
+      )
+      .then(() => undefined)
+      .catch((err) => {
+        console.error('PostgreSQL save error:', err);
+      });
+  }
+}
+
+async function initPostgres(): Promise<void> {
+  if (!DATABASE_URL) return;
+  try {
+    const req = createRequire(path.resolve(process.cwd(), 'package.json'));
+    const pgMod = req('pg') as { Pool: new (cfg: Record<string, unknown>) => PgPool };
+    pgPool = new pgMod.Pool({
+      connectionString: DATABASE_URL,
+      ssl: { rejectUnauthorized: false },
+    });
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS mosque_state (
+        id TEXT PRIMARY KEY,
+        data JSONB NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+    `);
+    const res = await pgPool.query('SELECT data FROM mosque_state WHERE id = $1', ['main']);
+    if (res.rows.length > 0 && res.rows[0].data) {
+      const parsed = res.rows[0].data as Partial<ServerDatabase>;
+      if (Array.isArray(parsed.groups) && parsed.groups.length > 0) {
+        db = normalizeLoadedDatabase(parsed);
+        processedOpIdSet = new Set(db.processedOpIds);
+        console.log('Loaded database from PostgreSQL / Supabase');
+        return;
+      }
+    }
+    await pgPool.query(
+      `INSERT INTO mosque_state (id, data, updated_at)
+       VALUES ('main', $1::jsonb, $2)
+       ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+      [JSON.stringify(db), Date.now()]
+    );
+    console.log('Initialized PostgreSQL / Supabase database');
+  } catch (err) {
+    console.error('PostgreSQL init error (falling back to local JSON):', err);
+    pgPool = null;
+  }
 }
 
 let db: ServerDatabase = loadDatabase();
@@ -608,6 +683,35 @@ function applyOperation(op: SyncOperation, user: AuthUser): { ok: boolean; summa
     return { ok: true, summary: `ملاحظة لولي أمر ${student ? student.name : studentId}` };
   }
 
+  if (op.type === 'DELETE_RECORDS_RANGE') {
+    if (user.role !== 'admin') return { ok: false };
+    const fromDate = sanitizeText(payload.fromDate, 20);
+    const toDate = sanitizeText(payload.toDate, 20);
+    const groupId = sanitizeText(payload.groupId, 80) || 'all';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      return { ok: false };
+    }
+    const prevCount = db.records.length + db.revisions.length;
+    db.records = db.records.filter(
+      (r) =>
+        !(
+          r.date >= fromDate &&
+          r.date <= toDate &&
+          (groupId === 'all' || r.groupId === groupId)
+        )
+    );
+    db.revisions = db.revisions.filter(
+      (r) =>
+        !(
+          r.date >= fromDate &&
+          r.date <= toDate &&
+          (groupId === 'all' || r.groupId === groupId)
+        )
+    );
+    const removed = prevCount - (db.records.length + db.revisions.length);
+    return { ok: true, summary: `حذف ${removed} سجل (${fromDate} إلى ${toDate})` };
+  }
+
   return { ok: false };
 }
 
@@ -675,6 +779,7 @@ function createZipBuffer(entries: Array<{ name: string; data: Buffer }>): Buffer
 }
 
 async function startServer(): Promise<void> {
+  await initPostgres();
   const app = express();
   app.disable('x-powered-by');
   app.set('etag', 'strong');
