@@ -4,8 +4,10 @@ import type {
   AuthUser,
   BehaviorStatus,
   DailyRecord,
+  GroupInfo,
   HifzEntry,
   OfflineVerifier,
+  ParentNote,
   RevisionAmountType,
   RevisionEntry,
   RevisionRecord,
@@ -52,6 +54,7 @@ const DEFAULT_SNAPSHOT: AppSnapshot = {
   records: [],
   revisions: [],
   syncLogs: [],
+  parentNotes: [],
   serverTime: 0,
 };
 
@@ -78,6 +81,7 @@ export function loadLocalState(): LocalStoreState {
         records: Array.isArray(parsed.snapshot?.records) ? parsed.snapshot.records : [],
         revisions: Array.isArray(parsed.snapshot?.revisions) ? parsed.snapshot.revisions : [],
         syncLogs: Array.isArray(parsed.snapshot?.syncLogs) ? parsed.snapshot.syncLogs : [],
+        parentNotes: Array.isArray(parsed.snapshot?.parentNotes) ? parsed.snapshot.parentNotes : [],
         serverTime: typeof parsed.snapshot?.serverTime === 'number' ? parsed.snapshot.serverTime : 0,
       },
       pendingQueue: Array.isArray(parsed.pendingQueue) ? parsed.pendingQueue : [],
@@ -114,6 +118,7 @@ export function applyOperationsLocally(
   let students = [...(snapshot.students || [])];
   let records = [...(snapshot.records || [])];
   let revisions = [...(snapshot.revisions || [])];
+  let parentNotes = [...(snapshot.parentNotes || [])];
 
   for (const op of operations) {
     const p = op.payload;
@@ -165,6 +170,11 @@ export function applyOperationsLocally(
       if (groups.length > 1) {
         groups = groups.filter((g) => g.id !== id);
       }
+    } else if (op.type === 'ADD_PARENT_NOTE') {
+      const note = p as unknown as ParentNote;
+      if (note && note.id && note.studentId && note.message && !parentNotes.some((n) => n.id === note.id)) {
+        parentNotes = [note, ...parentNotes];
+      }
     }
   }
 
@@ -174,6 +184,7 @@ export function applyOperationsLocally(
     students,
     records,
     revisions,
+    parentNotes,
   };
 }
 
@@ -284,6 +295,7 @@ export function normalizePhone(rawPhone: string): string {
   if (!rawPhone) return '';
   let cleaned = String(rawPhone).replace(/[^\d+]/g, '');
   if (cleaned.startsWith('+')) cleaned = cleaned.slice(1);
+  if (cleaned.startsWith('00')) cleaned = cleaned.slice(2);
   if (cleaned.startsWith('0') && cleaned.length === 10) {
     cleaned = '213' + cleaned.slice(1);
   }
@@ -293,6 +305,10 @@ export function normalizePhone(rawPhone: string): string {
 export function normalizeGuardianName(name: string): string {
   return String(name || '')
     .trim()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
     .replace(/\s+/g, ' ')
     .toLowerCase();
 }
@@ -307,7 +323,12 @@ export function isGuardianMatch(
   const sPhone = normalizePhone(student.phone);
   const qPhone = normalizePhone(phone);
   if (!sName || !qName || !sPhone || !qPhone) return false;
-  return sName === qName && sPhone === qPhone;
+  if (sName !== qName) return false;
+  if (sPhone === qPhone) return true;
+  // Also match last 9 digits (e.g. local 0550... vs +213550...)
+  const sTail = sPhone.length >= 9 ? sPhone.slice(-9) : sPhone;
+  const qTail = qPhone.length >= 9 ? qPhone.slice(-9) : qPhone;
+  return sTail === qTail;
 }
 
 export function isAbsentAttendance(att: AttendanceStatus): boolean {
@@ -1364,4 +1385,56 @@ export function resizeImageToDataUrl(file: File): Promise<string> {
     };
     reader.readAsDataURL(file);
   });
+}
+
+export interface AbsenceAlert {
+  student: Student;
+  groupName: string;
+  streak: number;
+  lastAbsentDate: string;
+}
+
+export function computeConsecutiveAbsenceAlerts(
+  students: Student[],
+  records: DailyRecord[],
+  groups: GroupInfo[],
+  minStreak = 3
+): AbsenceAlert[] {
+  const groupNameMap = new Map<string, string>();
+  for (const g of groups) {
+    groupNameMap.set(g.id, g.name);
+  }
+
+  const recordsByStudent = new Map<string, DailyRecord[]>();
+  for (const r of records) {
+    const list = recordsByStudent.get(r.studentId);
+    if (list) list.push(r);
+    else recordsByStudent.set(r.studentId, [r]);
+  }
+
+  const alerts: AbsenceAlert[] = [];
+  for (const student of students) {
+    const list = recordsByStudent.get(student.id);
+    if (!list || list.length < minStreak) continue;
+    list.sort((a, b) => b.date.localeCompare(a.date));
+    let streak = 0;
+    for (const r of list) {
+      if (isAbsentAttendance(r.attendance)) {
+        streak += 1;
+      } else {
+        break;
+      }
+    }
+    if (streak >= minStreak) {
+      alerts.push({
+        student,
+        groupName: groupNameMap.get(student.groupId) || 'فوج غير محدد',
+        streak,
+        lastAbsentDate: list[0].date,
+      });
+    }
+  }
+
+  alerts.sort((a, b) => b.streak - a.streak || b.lastAbsentDate.localeCompare(a.lastAbsentDate));
+  return alerts;
 }

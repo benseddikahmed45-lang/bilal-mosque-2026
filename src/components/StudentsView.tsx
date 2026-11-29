@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Edit3, Plus, Search, Trash2 } from 'lucide-react';
+import { Edit3, MessageSquarePlus, Plus, Search, Trash2 } from 'lucide-react';
 import type { GroupInfo, Student } from '../types.ts';
 import { calculateAge } from '../lib/offlineStore.ts';
 import { StudentAvatar } from './StudentAvatar.tsx';
@@ -10,6 +10,7 @@ interface StudentsViewProps {
   onAddStudent: () => void;
   onEditStudent: (student: Student) => void;
   onDeleteStudent: (studentId: string) => void;
+  onSendParentNote?: (student: Student) => void;
 }
 
 export function StudentsView({
@@ -18,6 +19,7 @@ export function StudentsView({
   onAddStudent,
   onEditStudent,
   onDeleteStudent,
+  onSendParentNote,
 }: StudentsViewProps) {
   const [search, setSearch] = useState('');
   const [groupFilter, setGroupFilter] = useState('all');
@@ -158,6 +160,17 @@ export function StudentsView({
                             <Edit3 className="w-3.5 h-3.5 text-[#0b4f35]" />
                             <span>تعديل الملف</span>
                           </button>
+
+                          {onSendParentNote && (
+                            <button
+                              type="button"
+                              onClick={() => onSendParentNote(st)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-emerald-300 bg-emerald-50 text-emerald-800 rounded-lg text-xs font-semibold hover:bg-emerald-100 cursor-pointer"
+                            >
+                              <MessageSquarePlus className="w-3.5 h-3.5" />
+                              <span>ملاحظة للولي</span>
+                            </button>
+                          )}
 
                           {confirmDeleteId === st.id ? (
                             <div className="inline-flex items-center gap-1">

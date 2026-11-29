@@ -14,6 +14,7 @@ import type {
   AuthUser,
   DailyRecord,
   GroupInfo,
+  ParentNote,
   RevisionRecord,
   Student,
 } from '../types.ts';
@@ -26,6 +27,7 @@ interface ParentPortalViewProps {
   students: Student[];
   records: DailyRecord[];
   revisions: RevisionRecord[];
+  parentNotes?: ParentNote[];
   onLogout: () => void;
 }
 
@@ -35,6 +37,7 @@ export function ParentPortalView({
   students,
   records,
   revisions,
+  parentNotes = [],
   onLogout,
 }: ParentPortalViewProps) {
   const [selectedStudentId, setSelectedStudentId] = useState<string>(
@@ -65,6 +68,13 @@ export function ParentPortalView({
       .filter((r) => r.studentId === activeStudent.id)
       .sort((a, b) => b.date.localeCompare(a.date));
   }, [revisions, activeStudent]);
+
+  const studentDirectNotes = useMemo(() => {
+    if (!activeStudent) return [];
+    return parentNotes
+      .filter((n) => n.studentId === activeStudent.id)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }, [parentNotes, activeStudent]);
 
   const stats = useMemo(() => {
     let presentDays = 0;
@@ -251,6 +261,25 @@ export function ParentPortalView({
                     </h3>
                   </div>
 
+                  {studentDirectNotes.length > 0 && (
+                    <div className="space-y-2">
+                      {studentDirectNotes.map((n) => (
+                        <div
+                          key={n.id}
+                          className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-950 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs text-emerald-800 font-bold">
+                            <span>رسالة من: {n.senderName}</span>
+                            <span className="tabular-nums font-normal">
+                              {new Date(n.createdAt).toLocaleDateString('ar-DZ')}
+                            </span>
+                          </div>
+                          <p className="leading-relaxed">{n.message}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {activeStudent.notes && activeStudent.notes.trim() ? (
                     <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-950 leading-relaxed">
                       <p className="text-xs font-bold text-amber-800 mb-1">
@@ -275,6 +304,7 @@ export function ParentPortalView({
                       ))}
                     </div>
                   ) : (
+                    studentDirectNotes.length === 0 &&
                     !activeStudent.notes?.trim() && (
                       <p className="text-xs text-slate-500">
                         لا توجد ملاحظات مسجلة من المعلم حتى الآن.

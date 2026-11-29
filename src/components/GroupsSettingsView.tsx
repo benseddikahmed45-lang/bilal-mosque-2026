@@ -321,8 +321,14 @@ export function GroupsSettingsView({
                           </button>
                         </div>
                       ) : (
-                        <span className="text-xs font-semibold text-slate-600">
-                          {g.hasPasscode ? 'محمية بكلمة مرور' : 'غير معينة بعد'}
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+                          {g.hasPasscode ? (
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200">
+                              مثبّتة ومحمية (تتطلب الإدارة للتغيير)
+                            </span>
+                          ) : (
+                            'غير معينة بعد'
+                          )}
                         </span>
                       )}
                     </td>

@@ -100,12 +100,22 @@ export interface SyncLogEntry {
   summary: string;
 }
 
+export interface ParentNote {
+  id: string;
+  studentId: string;
+  groupId: string;
+  message: string;
+  senderName: string;
+  createdAt: number;
+}
+
 export interface AppSnapshot {
   groups: GroupInfo[];
   students: Student[];
   records: DailyRecord[];
   revisions: RevisionRecord[];
   syncLogs: SyncLogEntry[];
+  parentNotes?: ParentNote[];
   serverTime: number;
 }
 
@@ -115,7 +125,8 @@ export type SyncOperationType =
   | 'UPSERT_STUDENT'
   | 'DELETE_STUDENT'
   | 'UPSERT_GROUP'
-  | 'DELETE_GROUP';
+  | 'DELETE_GROUP'
+  | 'ADD_PARENT_NOTE';
 
 export interface SyncOperation {
   opId: string;

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   BookMarked,
   BookOpen,
@@ -7,7 +8,9 @@ import {
   Building2,
   LogOut,
   Menu,
+  MessageSquarePlus,
   RefreshCw,
+  Send,
   UserCheck,
   Users,
   Wifi,
@@ -15,9 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AppSnapshot,
   AuthUser,
   DailyRecord,
   GroupInfo,
+  ParentNote,
   RevisionRecord,
   Student,
   SyncOperation,
@@ -25,6 +30,7 @@ import type {
 } from './types.ts';
 import {
   applyOperationsLocally,
+  computeConsecutiveAbsenceAlerts,
   createDefaultSeedSnapshot,
   createOfflineVerifier,
   isGuardianMatch,
@@ -50,6 +56,29 @@ import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 type TabKey = 'daily' | 'attendance' | 'revision' | 'reports' | 'mutun' | 'students' | 'groups';
 
 const SESSION_STORAGE_KEY = 'bilal_mosque_session_v1';
+const PARENT_SNAP_STORAGE_KEY = 'bilal_mosque_parent_snap_v1';
+
+function loadSavedParentSnapshot(): AppSnapshot | null {
+  try {
+    const raw = window.sessionStorage.getItem(PARENT_SNAP_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as AppSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+function saveSavedParentSnapshot(snap: AppSnapshot | null): void {
+  try {
+    if (snap) {
+      window.sessionStorage.setItem(PARENT_SNAP_STORAGE_KEY, JSON.stringify(snap));
+    } else {
+      window.sessionStorage.removeItem(PARENT_SNAP_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+}
 
 function loadSavedSession(): { user: AuthUser | null; token: string } {
   try {
@@ -111,6 +140,9 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(initialSession.current.user);
   const currentUserRef = useRef<AuthUser | null>(currentUser);
   currentUserRef.current = currentUser;
+  const [parentSnapshot, setParentSnapshot] = useState<AppSnapshot | null>(() =>
+    loadSavedParentSnapshot()
+  );
   const [activeTab, setActiveTab] = useState<TabKey>('daily');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -135,6 +167,10 @@ export default function App() {
 
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
+  const [noteModalStudent, setNoteModalStudent] = useState<Student | null>(null);
+  const [noteMessage, setNoteMessage] = useState('');
+  const [noteSentFeedback, setNoteSentFeedback] = useState('');
+  const [absenceAlertsOpen, setAbsenceAlertsOpen] = useState(false);
 
   const updateLocalState = useCallback(
     (updater: (prev: LocalStoreState) => LocalStoreState) => {
@@ -592,38 +628,34 @@ export default function App() {
     setAuthLoading(true);
     setAuthError('');
 
-    if (navigator.onLine && serverAvailableRef.current) {
+    if (navigator.onLine && !isStaticHostRef.current) {
       try {
         const res = await fetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ role: 'parent', guardianName, phone }),
         });
-        if (isJsonResponse(res)) {
+        if (res.status === 404 || (res.ok && !isJsonResponse(res))) {
+          isStaticHostRef.current = true;
+          setServerAvailable(false);
+          serverAvailableRef.current = false;
+        } else if (isJsonResponse(res)) {
           const data = await res.json();
-          if (!res.ok) {
-            setAuthError(data.error || 'لم يتم العثور على طلاب مسجلين بهذا الاسم ورقم الهاتف.');
+          if (res.ok) {
+            tokenRef.current = data.token;
+            currentUserRef.current = data.user;
+            saveSavedSession(data.user, data.token);
+            setParentSnapshot(data.snapshot);
+            saveSavedParentSnapshot(data.snapshot);
+            setCurrentUser(data.user);
+            setNeedsReauthToSync(false);
             setAuthLoading(false);
             return;
           }
-          tokenRef.current = data.token;
-          currentUserRef.current = data.user;
-          setCurrentUser(data.user);
-          setNeedsReauthToSync(false);
-          updateLocalState((prev) => ({
-            ...prev,
-            snapshot: applyOperationsLocally(data.snapshot, prev.pendingQueue),
-            lastSyncedAt: Date.now(),
-          }));
-          setAuthLoading(false);
-          return;
-        } else {
-          setServerAvailable(false);
-          serverAvailableRef.current = false;
+          // If server didn't find them, check local snapshot too in case student was just added locally
         }
       } catch {
-        setServerAvailable(false);
-        serverAvailableRef.current = false;
+        // Network error / offline — fall through to local snapshot match
       }
     }
 
@@ -644,6 +676,9 @@ export default function App() {
     };
     tokenRef.current = '';
     currentUserRef.current = parentUser;
+    saveSavedSession(parentUser, '');
+    setParentSnapshot(null);
+    saveSavedParentSnapshot(null);
     setCurrentUser(parentUser);
     setAuthError('');
     setAuthLoading(false);
@@ -660,6 +695,8 @@ export default function App() {
   const handleLogout = () => {
     saveLocalState(localStateRef.current);
     clearSavedSession();
+    setParentSnapshot(null);
+    saveSavedParentSnapshot(null);
     tokenRef.current = '';
     setCurrentUser(null);
     setNeedsReauthToSync(false);
@@ -787,6 +824,25 @@ export default function App() {
     (groupId: string) => {
       if (currentUser?.role !== 'admin') return;
       enqueueOperation('DELETE_GROUP', { id: groupId });
+    },
+    [currentUser, enqueueOperation]
+  );
+
+  const handleSendParentNote = useCallback(
+    (student: Student, message: string) => {
+      if (!currentUser || !message.trim()) return;
+      const note: ParentNote = {
+        id: `pnote_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        studentId: student.id,
+        groupId: student.groupId,
+        message: message.trim(),
+        senderName: currentUser.name,
+        createdAt: Date.now(),
+      };
+      enqueueOperation('ADD_PARENT_NOTE', note as unknown as Record<string, unknown>);
+      setNoteMessage('');
+      setNoteSentFeedback('تم إرسال الملاحظة وستظهر لولي الأمر عند دخوله.');
+      window.setTimeout(() => setNoteSentFeedback(''), 3000);
     },
     [currentUser, enqueueOperation]
   );
@@ -931,6 +987,16 @@ export default function App() {
     }
   };
 
+  const absenceAlerts = useMemo(() => {
+    if (currentUser?.role !== 'admin') return [];
+    return computeConsecutiveAbsenceAlerts(
+      localState.snapshot.students,
+      localState.snapshot.records,
+      localState.snapshot.groups,
+      3
+    );
+  }, [currentUser, localState.snapshot.students, localState.snapshot.records, localState.snapshot.groups]);
+
   if (!currentUser) {
     return (
       <LoginView
@@ -950,8 +1016,9 @@ export default function App() {
   }
 
   if (currentUser.role === 'parent') {
+    const viewSnap = parentSnapshot || localState.snapshot;
     const parentIdSet = new Set(currentUser.studentIds || []);
-    const parentStudents = localState.snapshot.students.filter((s) =>
+    const parentStudents = viewSnap.students.filter((s) =>
       parentIdSet.size > 0
         ? parentIdSet.has(s.id)
         : isGuardianMatch(s, currentUser.name, currentUser.parentPhone || '')
@@ -960,10 +1027,13 @@ export default function App() {
     return (
       <ParentPortalView
         currentUser={currentUser}
-        groups={localState.snapshot.groups}
+        groups={viewSnap.groups}
         students={parentStudents}
-        records={localState.snapshot.records.filter((r) => matchedStudentIds.has(r.studentId))}
-        revisions={localState.snapshot.revisions.filter((r) => matchedStudentIds.has(r.studentId))}
+        records={viewSnap.records.filter((r) => matchedStudentIds.has(r.studentId))}
+        revisions={viewSnap.revisions.filter((r) => matchedStudentIds.has(r.studentId))}
+        parentNotes={(viewSnap.parentNotes || []).filter((n) =>
+          matchedStudentIds.has(n.studentId)
+        )}
         onLogout={handleLogout}
       />
     );
@@ -1203,6 +1273,69 @@ export default function App() {
             </div>
           )}
 
+          {isAdmin && absenceAlerts.length > 0 && (
+            <div className="bg-red-50 border border-red-200 rounded-xl overflow-hidden no-print">
+              <button
+                type="button"
+                onClick={() => setAbsenceAlertsOpen((v) => !v)}
+                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-right hover:bg-red-100/50 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5 text-red-900">
+                  <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
+                  <span className="text-sm font-bold">
+                    تنبيه الغياب المتكرر: {absenceAlerts.length} طلاب تغيّبوا 3 حصص متتالية فأكثر
+                  </span>
+                </div>
+                <span className="text-xs font-bold text-red-700 shrink-0">
+                  {absenceAlertsOpen ? 'إخفاء' : 'عرض القائمة'}
+                </span>
+              </button>
+              {absenceAlertsOpen && (
+                <div className="border-t border-red-200 bg-white divide-y divide-red-100">
+                  {absenceAlerts.map((alert) => (
+                    <div
+                      key={alert.student.id}
+                      className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
+                    >
+                      <div>
+                        <span className="font-bold text-slate-900">{alert.student.name}</span>
+                        <span className="text-xs text-slate-500 mx-2">· {alert.groupName}</span>
+                        <span className="inline-block px-2 py-0.5 rounded bg-red-100 text-red-800 text-xs font-bold">
+                          {alert.streak} أيام متتالية (آخرها {alert.lastAbsentDate})
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {alert.student.phone && (
+                          <a
+                            href={`tel:${alert.student.phone}`}
+                            dir="ltr"
+                            className="px-2.5 py-1 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            {alert.student.phone}
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNoteModalStudent(alert.student);
+                            setNoteMessage(
+                              `السلام عليكم، نلفت انتباهكم إلى غياب ابنكم ${alert.student.name} لمدة ${alert.streak} حصص متتالية، نرجو التواصل مع الإدارة.`
+                            );
+                            setNoteSentFeedback('');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0b4f35] text-white text-xs font-bold hover:bg-[#0f6b48] cursor-pointer"
+                        >
+                          <MessageSquarePlus className="w-3.5 h-3.5" />
+                          <span>ملاحظة لولي الأمر</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {safeActiveTab === 'attendance' && (
             <AttendanceView
               currentUser={currentUser}
@@ -1282,6 +1415,11 @@ export default function App() {
                 setProfileModalOpen(true);
               }}
               onDeleteStudent={handleDeleteStudent}
+              onSendParentNote={(st) => {
+                setNoteModalStudent(st);
+                setNoteMessage('');
+                setNoteSentFeedback('');
+              }}
             />
           )}
 
@@ -1367,6 +1505,90 @@ export default function App() {
         }}
         onSave={handleSaveStudent}
       />
+
+      {noteModalStudent && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 no-print">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full overflow-hidden shadow-xl">
+            <div className="bg-[#0b4f35] text-white px-5 py-3.5 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <MessageSquarePlus className="w-5 h-5" />
+                <h3 className="text-base font-bold">
+                  إرسال ملاحظة لولي أمر: {noteModalStudent.name}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNoteModalStudent(null)}
+                className="text-emerald-100 hover:text-white cursor-pointer"
+                aria-label="إغلاق"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-500">
+                الولي المسجل: <span className="font-bold text-slate-700">{noteModalStudent.guardian || '-'}</span>
+                {noteModalStudent.phone ? ` (${noteModalStudent.phone})` : ''}
+              </p>
+
+              <textarea
+                rows={4}
+                value={noteMessage}
+                onChange={(e) => setNoteMessage(e.target.value)}
+                placeholder="اكتب ملاحظتك أو رسالتك الخاصة لولي الأمر لتظهر له مباشرة عند دخوله..."
+                className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:border-[#0b4f35] focus:ring-2 focus:ring-[#0b4f35]/15"
+              />
+
+              {noteSentFeedback && (
+                <p className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                  {noteSentFeedback}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNoteModalStudent(null)}
+                  className="px-4 py-2 border border-slate-300 text-slate-700 rounded-lg text-sm font-semibold hover:bg-slate-50 cursor-pointer"
+                >
+                  إغلاق
+                </button>
+                <button
+                  type="button"
+                  disabled={!noteMessage.trim()}
+                  onClick={() => handleSendParentNote(noteModalStudent, noteMessage)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0b4f35] hover:bg-[#0f6b48] disabled:opacity-50 text-white rounded-lg text-sm font-bold cursor-pointer"
+                >
+                  <Send className="w-4 h-4" />
+                  <span>إرسال لولي الأمر</span>
+                </button>
+              </div>
+
+              {(localState.snapshot.parentNotes || []).some(
+                (n) => n.studentId === noteModalStudent.id
+              ) && (
+                <div className="pt-3 border-t border-slate-100 space-y-2 max-h-40 overflow-y-auto">
+                  <p className="text-xs font-bold text-slate-500">الملاحظات المرسلة سابقاً:</p>
+                  {(localState.snapshot.parentNotes || [])
+                    .filter((n) => n.studentId === noteModalStudent.id)
+                    .map((n) => (
+                      <div
+                        key={n.id}
+                        className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 flex items-start justify-between gap-2"
+                      >
+                        <span>{n.message}</span>
+                        <span className="text-slate-400 shrink-0 tabular-nums">
+                          {new Date(n.createdAt).toLocaleDateString('ar-DZ')}
+                        </span>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

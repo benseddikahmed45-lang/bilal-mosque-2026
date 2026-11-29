@@ -11,6 +11,7 @@ import type {
   DailyRecord,
   GroupInfo,
   HifzEntry,
+  ParentNote,
   RevisionEntry,
   RevisionRecord,
   Student,
@@ -35,6 +36,7 @@ interface ServerDatabase {
   revisions: RevisionRecord[];
   processedOpIds: string[];
   syncLogs: SyncLogEntry[];
+  parentNotes?: ParentNote[];
 }
 
 interface AuthenticatedRequest extends Request {
@@ -100,6 +102,7 @@ function createSeedDatabase(): ServerDatabase {
     revisions: [],
     processedOpIds: [],
     syncLogs: [],
+    parentNotes: [],
   };
 }
 
@@ -130,6 +133,7 @@ function loadDatabase(): ServerDatabase {
       revisions: Array.isArray(parsed.revisions) ? parsed.revisions : [],
       processedOpIds: Array.isArray(parsed.processedOpIds) ? parsed.processedOpIds.slice(-10000) : [],
       syncLogs: Array.isArray(parsed.syncLogs) ? parsed.syncLogs.slice(-250) : [],
+      parentNotes: Array.isArray(parsed.parentNotes) ? parsed.parentNotes.slice(-2000) : [],
     };
   } catch {
     const seed = createSeedDatabase();
@@ -378,6 +382,7 @@ function buildScopedSnapshot(user: AuthUser) {
       records: db.records,
       revisions: db.revisions,
       syncLogs: db.syncLogs.slice(-60).reverse(),
+      parentNotes: (db.parentNotes || []).slice(0, 500),
       serverTime: Date.now(),
     };
   }
@@ -387,6 +392,7 @@ function buildScopedSnapshot(user: AuthUser) {
     records: db.records.filter((r) => r.groupId === user.groupId),
     revisions: db.revisions.filter((r) => r.groupId === user.groupId),
     syncLogs: [],
+    parentNotes: (db.parentNotes || []).filter((n) => n.groupId === user.groupId),
     serverTime: Date.now(),
   };
 }
@@ -576,6 +582,32 @@ function applyOperation(op: SyncOperation, user: AuthUser): { ok: boolean; summa
     return { ok: true, summary: found ? `حذف فوج ${found.name}` : undefined };
   }
 
+  if (op.type === 'ADD_PARENT_NOTE') {
+    const id = sanitizeText(payload.id, 80);
+    const studentId = sanitizeText(payload.studentId, 80);
+    const message = sanitizeText(payload.message, 600);
+    if (!id || !studentId || !message) return { ok: false };
+    const student = db.students.find((s) => s.id === studentId);
+    const targetGroupId = student ? student.groupId : sanitizeText(payload.groupId, 80);
+    if (user.role === 'group' && targetGroupId !== user.groupId) return { ok: false };
+    if (!targetGroupId) return { ok: false };
+    if (!db.parentNotes) db.parentNotes = [];
+    if (!db.parentNotes.some((n) => n.id === id)) {
+      db.parentNotes.unshift({
+        id,
+        studentId,
+        groupId: targetGroupId,
+        message,
+        senderName: sanitizeText(payload.senderName || op.actorName || user.name, 80),
+        createdAt: typeof payload.createdAt === 'number' ? payload.createdAt : Date.now(),
+      });
+      if (db.parentNotes.length > 2000) {
+        db.parentNotes = db.parentNotes.slice(0, 2000);
+      }
+    }
+    return { ok: true, summary: `ملاحظة لولي أمر ${student ? student.name : studentId}` };
+  }
+
   return { ok: false };
 }
 
@@ -657,8 +689,11 @@ async function startServer(): Promise<void> {
     }
     const origJson = res.json.bind(res);
     res.json = ((body: unknown) => {
+      if (res.headersSent || body === undefined) {
+        return origJson(body);
+      }
       const jsonStr = JSON.stringify(body);
-      if (jsonStr.length < 1024) {
+      if (!jsonStr || jsonStr.length < 1024) {
         return origJson(body);
       }
       const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'), { level: zlib.constants.Z_BEST_SPEED });
@@ -705,20 +740,35 @@ async function startServer(): Promise<void> {
     const role = sanitizeText(req.body?.role, 80);
 
     if (role === 'parent') {
-      const guardianName = sanitizeText(req.body?.guardianName, 120)
-        .replace(/\s+/g, ' ')
-        .toLowerCase();
-      const phone = sanitizeText(req.body?.phone, 40).replace(/[^\d+]/g, '').replace(/^\+/, '');
-      const normPhone = phone.startsWith('0') && phone.length === 10 ? '213' + phone.slice(1) : phone;
+      const normName = (v: string) =>
+        v
+          .trim()
+          .replace(/[\u064B-\u065F\u0670]/g, '')
+          .replace(/[أإآٱ]/g, 'ا')
+          .replace(/ة/g, 'ه')
+          .replace(/ى/g, 'ي')
+          .replace(/\s+/g, ' ')
+          .toLowerCase();
+      const normPh = (v: string) => {
+        let c = v.replace(/[^\d+]/g, '').replace(/^\+/, '');
+        if (c.startsWith('00')) c = c.slice(2);
+        if (c.startsWith('0') && c.length === 10) c = '213' + c.slice(1);
+        return c;
+      };
+      const guardianName = normName(sanitizeText(req.body?.guardianName, 120));
+      const normPhone = normPh(sanitizeText(req.body?.phone, 40));
       if (!guardianName || !normPhone) {
         res.status(400).json({ error: 'يرجى إدخال اسم ولي الأمر ورقم الهاتف.' });
         return;
       }
       const matched = db.students.filter((s) => {
-        const sGuard = (s.guardian || '').trim().replace(/\s+/g, ' ').toLowerCase();
-        const sPhRaw = (s.phone || '').replace(/[^\d+]/g, '').replace(/^\+/, '');
-        const sPh = sPhRaw.startsWith('0') && sPhRaw.length === 10 ? '213' + sPhRaw.slice(1) : sPhRaw;
-        return sGuard === guardianName && sPh === normPhone;
+        const sGuard = normName(s.guardian || '');
+        const sPh = normPh(s.phone || '');
+        if (!sGuard || !sPh || sGuard !== guardianName) return false;
+        if (sPh === normPhone) return true;
+        const sTail = sPh.length >= 9 ? sPh.slice(-9) : sPh;
+        const qTail = normPhone.length >= 9 ? normPhone.slice(-9) : normPhone;
+        return sTail === qTail;
       });
       if (matched.length === 0) {
         res.status(401).json({ error: 'لم يتم العثور على طلاب مسجلين بهذا الاسم ورقم الهاتف.' });
@@ -745,6 +795,7 @@ async function startServer(): Promise<void> {
           students: matched,
           records: db.records.filter((r) => studentIdSet.has(r.studentId)),
           revisions: db.revisions.filter((r) => studentIdSet.has(r.studentId)),
+          parentNotes: (db.parentNotes || []).filter((n) => studentIdSet.has(n.studentId)),
           syncLogs: [],
           serverTime: Date.now(),
         },
