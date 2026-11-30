@@ -1,5 +1,5 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react';
-import { Download, FileCode2, KeyRound, Plus, Trash2, Upload } from 'lucide-react';
+import { Check, Download, FileCode2, KeyRound, Pencil, Plus, Trash2, Upload, X } from 'lucide-react';
 import type { GroupInfo, Student } from '../types.ts';
 
 interface GroupsSettingsViewProps {
@@ -39,6 +39,11 @@ export function GroupsSettingsView({
   const [editingPassGroupId, setEditingPassGroupId] = useState('');
   const [editingPassValue, setEditingPassValue] = useState('');
 
+  const [editingGroupId, setEditingGroupId] = useState('');
+  const [editingGroupName, setEditingGroupName] = useState('');
+  const [editingGroupTeacher, setEditingGroupTeacher] = useState('');
+  const [tableMsg, setTableMsg] = useState('');
+
   const [newAdminPass, setNewAdminPass] = useState('');
   const [adminPassMsg, setAdminPassMsg] = useState('');
   const [backupMsg, setBackupMsg] = useState('');
@@ -77,6 +82,25 @@ export function GroupsSettingsView({
     });
     setEditingPassGroupId('');
     setEditingPassValue('');
+    setTableMsg(`تم تحديث كلمة مرور "${grp.name}" بنجاح.`);
+  };
+
+  const handleUpdateGroupInfo = (grp: GroupInfo) => {
+    const trimmedName = editingGroupName.trim();
+    if (!trimmedName) {
+      setTableMsg('يرجى إدخال اسم الفوج.');
+      return;
+    }
+    onSaveGroup({
+      id: grp.id,
+      name: trimmedName,
+      teacher: editingGroupTeacher.trim(),
+      hasPasscode: grp.hasPasscode,
+    });
+    setEditingGroupId('');
+    setEditingGroupName('');
+    setEditingGroupTeacher('');
+    setTableMsg(`تم تحديث بيانات "${trimmedName}" بنجاح.`);
   };
 
   const handleAdminPassSubmit = async (e: FormEvent) => {
@@ -270,8 +294,9 @@ export function GroupsSettingsView({
       </div>
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 sm:px-6 py-4 border-b border-slate-200">
+        <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-bold text-slate-900">الأفواج المسجلة</h3>
+          {tableMsg && <p className="text-xs font-semibold text-[#0b4f35]">{tableMsg}</p>}
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-right border-collapse">
@@ -288,10 +313,35 @@ export function GroupsSettingsView({
               {groups.map((g) => {
                 const count = students.filter((s) => s.groupId === g.id).length;
                 const isEditingPass = editingPassGroupId === g.id;
+                const isEditingGroup = editingGroupId === g.id;
                 return (
                   <tr key={g.id} className="hover:bg-slate-50/60">
-                    <td className="py-3 px-4 font-bold text-slate-900">{g.name}</td>
-                    <td className="py-3 px-4 text-slate-700">{g.teacher || '-'}</td>
+                    <td className="py-3 px-4 font-bold text-slate-900">
+                      {isEditingGroup ? (
+                        <input
+                          type="text"
+                          value={editingGroupName}
+                          onChange={(e) => setEditingGroupName(e.target.value)}
+                          placeholder="اسم الفوج..."
+                          className="w-full min-w-[140px] px-2.5 py-1.5 border border-[#0b4f35] rounded-md text-xs font-bold focus:outline-none"
+                        />
+                      ) : (
+                        g.name
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-slate-700">
+                      {isEditingGroup ? (
+                        <input
+                          type="text"
+                          value={editingGroupTeacher}
+                          onChange={(e) => setEditingGroupTeacher(e.target.value)}
+                          placeholder="اسم المشرف..."
+                          className="w-full min-w-[140px] px-2.5 py-1.5 border border-slate-300 rounded-md text-xs focus:outline-none focus:border-[#0b4f35]"
+                        />
+                      ) : (
+                        g.teacher || '-'
+                      )}
+                    </td>
                     <td className="py-3 px-4">
                       {isEditingPass ? (
                         <div className="flex items-center gap-2 max-w-xs">
@@ -334,18 +384,63 @@ export function GroupsSettingsView({
                     </td>
                     <td className="py-3 px-4 tabular-nums text-slate-700">{count} طالب</td>
                     <td className="py-3 px-4">
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingPassGroupId(g.id);
-                            setEditingPassValue('');
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 text-slate-800 rounded-lg text-xs font-semibold hover:bg-slate-50 cursor-pointer"
-                        >
-                          <KeyRound className="w-3.5 h-3.5 text-[#0b4f35]" />
-                          <span>{g.hasPasscode ? 'تغيير كلمة المرور' : 'تعيين كلمة مرور'}</span>
-                        </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isEditingGroup ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateGroupInfo(g)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0b4f35] hover:bg-[#0f6b48] text-white rounded-lg text-xs font-semibold cursor-pointer"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>حفظ</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingGroupId('');
+                                setEditingGroupName('');
+                                setEditingGroupTeacher('');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 text-slate-600 rounded-lg text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>إلغاء</span>
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingGroupId(g.id);
+                                setEditingGroupName(g.name);
+                                setEditingGroupTeacher(g.teacher || '');
+                                setEditingPassGroupId('');
+                                setEditingPassValue('');
+                                setConfirmDeleteId('');
+                                setTableMsg('');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-[#b68d40]/50 text-[#8a6728] bg-[#b68d40]/5 rounded-lg text-xs font-semibold hover:bg-[#b68d40]/15 cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>تعديل</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingPassGroupId(g.id);
+                                setEditingPassValue('');
+                                setEditingGroupId('');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 text-slate-800 rounded-lg text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                            >
+                              <KeyRound className="w-3.5 h-3.5 text-[#0b4f35]" />
+                              <span>{g.hasPasscode ? 'تغيير كلمة المرور' : 'تعيين كلمة مرور'}</span>
+                            </button>
+                          </>
+                        )}
 
                         {groups.length > 1 &&
                           (confirmDeleteId === g.id ? (

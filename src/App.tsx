@@ -9,6 +9,7 @@ import {
   LogOut,
   Menu,
   MessageSquarePlus,
+  QrCode,
   RefreshCw,
   Send,
   UserCheck,
@@ -49,11 +50,12 @@ import { RevisionView } from './components/RevisionView.tsx';
 import { ReportsView } from './components/ReportsView.tsx';
 import { StudentsView } from './components/StudentsView.tsx';
 import { GroupsSettingsView } from './components/GroupsSettingsView.tsx';
+import { SystemQrView } from './components/SystemQrView.tsx';
 import { MutunView } from './components/MutunView.tsx';
 import { StudentProfileModal } from './components/StudentProfileModal.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 
-type TabKey = 'daily' | 'attendance' | 'revision' | 'reports' | 'mutun' | 'students' | 'groups';
+type TabKey = 'daily' | 'attendance' | 'revision' | 'reports' | 'mutun' | 'students' | 'groups' | 'qr';
 
 const SESSION_STORAGE_KEY = 'bilal_mosque_session_v1';
 const PARENT_SNAP_STORAGE_KEY = 'bilal_mosque_parent_snap_v1';
@@ -1190,11 +1192,14 @@ export default function App() {
     { key: 'mutun', label: 'المتون العلمية', icon: BookText },
     { key: 'students', label: 'إدارة وتسجيل الطلاب', icon: Users, adminOnly: true },
     { key: 'groups', label: 'إدارة الأفواج والإعدادات', icon: Building2, adminOnly: true },
+    { key: 'qr', label: 'بطاقة QR للمنظومة', icon: QrCode, adminOnly: true },
   ];
 
   const visibleNavItems = navItems.filter((item) => !item.adminOnly || isAdmin);
   const safeActiveTab: TabKey =
-    !isAdmin && (activeTab === 'students' || activeTab === 'groups') ? 'daily' : activeTab;
+    !isAdmin && (activeTab === 'students' || activeTab === 'groups' || activeTab === 'qr')
+      ? 'daily'
+      : activeTab;
 
   const pendingCount = localState.pendingQueue.filter((op) =>
     canUserSyncOp(op, currentUser)
@@ -1562,6 +1567,8 @@ export default function App() {
               onDownloadSourceCode={handleDownloadSourceCode}
             />
           )}
+
+          {safeActiveTab === 'qr' && isAdmin && <SystemQrView />}
         </main>
       </div>
 
@@ -1608,7 +1615,10 @@ export default function App() {
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
               className={`flex flex-col items-center justify-center gap-1 py-2.5 px-1 text-[11px] font-bold transition-colors cursor-pointer ${
-                safeActiveTab === 'students' || safeActiveTab === 'groups' || mobileMenuOpen
+                safeActiveTab === 'students' ||
+                safeActiveTab === 'groups' ||
+                safeActiveTab === 'qr' ||
+                mobileMenuOpen
                   ? 'text-[#0b4f35]'
                   : 'text-slate-500 hover:text-slate-800'
               }`}
