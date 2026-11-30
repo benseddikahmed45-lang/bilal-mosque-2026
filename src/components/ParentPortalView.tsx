@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   BookMarked,
   BookOpen,
   CalendarDays,
@@ -28,6 +29,8 @@ interface ParentPortalViewProps {
   records: DailyRecord[];
   revisions: RevisionRecord[];
   parentNotes?: ParentNote[];
+  initialShowWelcome?: boolean;
+  onWelcomeDone?: () => void;
   onLogout: () => void;
 }
 
@@ -38,8 +41,25 @@ export function ParentPortalView({
   records,
   revisions,
   parentNotes = [],
+  initialShowWelcome = false,
+  onWelcomeDone,
   onLogout,
 }: ParentPortalViewProps) {
+  const [showWelcome, setShowWelcome] = useState(initialShowWelcome);
+  const [secondsLeft, setSecondsLeft] = useState(10);
+
+  useEffect(() => {
+    if (!showWelcome) return;
+    if (secondsLeft <= 0) {
+      setShowWelcome(false);
+      onWelcomeDone?.();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSecondsLeft((s) => s - 1);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [showWelcome, secondsLeft, onWelcomeDone]);
   const [selectedStudentId, setSelectedStudentId] = useState<string>(
     () => students[0]?.id || ''
   );
@@ -118,17 +138,87 @@ export function ParentPortalView({
 
   const activeGroup = activeStudent ? groupMap.get(activeStudent.groupId) : undefined;
 
+  if (showWelcome) {
+    const progressPct = Math.round(((10 - secondsLeft) / 10) * 100);
+    return (
+      <div className="min-h-screen bg-gradient-to-b from-[#0b4f35] via-[#0e6041] to-[#083926] text-white flex flex-col items-center justify-center px-4 py-8">
+        <div className="max-w-2xl w-full bg-white/10 backdrop-blur-md border border-white/20 rounded-3xl p-6 sm:p-10 shadow-2xl text-center space-y-6">
+          <div className="mx-auto w-28 h-28 sm:w-32 sm:h-32 rounded-2xl bg-white p-1.5 shadow-lg border-2 border-[#d4af37]/70 overflow-hidden">
+            <img
+              src="/mosque-logo.jpg"
+              alt="شعار مسجد بلال بن رباح"
+              className="w-full h-full object-contain rounded-xl"
+            />
+          </div>
+
+          <div className="space-y-4">
+            <h1 className="font-mosque text-2xl sm:text-3xl font-bold text-[#f7e3a1] leading-snug">
+              مرحباً بكم في المنصة الرقمية لمسجد بلال بن رباح
+            </h1>
+
+            <p className="text-base sm:text-lg font-bold text-emerald-100">
+              نحييكم بتحية الإسلام: السلام عليكم ورحمة الله تعالى وبركاته
+            </p>
+
+            <p className="text-sm sm:text-base text-white/95 leading-loose">
+              ويسعدنا انضمامكم إلينا في هذه المساحة التفاعلية المخصصة لمتابعة المسيرة القرآنية
+              والتربوية لأبنائكم، هدفنا أن نكون جسر تواصل دائم بين المسجد والأسرة لنواكب معاً
+              خطواتهم نحو حفظ كتاب الله وتنشئتهم على القيم النبيلة.
+            </p>
+
+            <p className="font-mosque text-lg sm:text-xl font-bold text-[#f7e3a1] pt-1">
+              نسأل الله أن يبارك فيهم ويجعلهم من أهل القرآن وخاصته.
+            </p>
+          </div>
+
+          <div className="pt-2 space-y-3">
+            <div className="w-full max-w-xs mx-auto bg-white/15 rounded-full h-2 overflow-hidden">
+              <div
+                className="bg-[#f7e3a1] h-full transition-all duration-1000 ease-linear"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
+              <span className="text-xs text-emerald-100 tabular-nums">
+                سيتم الدخول تلقائياً خلال {secondsLeft} ثوانٍ...
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowWelcome(false);
+                  onWelcomeDone?.();
+                }}
+                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-white text-[#0b4f35] hover:bg-emerald-50 font-bold text-sm shadow transition-colors cursor-pointer"
+              >
+                <span>دخول الآن</span>
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#f6f8f7] text-slate-900 flex flex-col">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="font-mosque text-xl sm:text-2xl font-bold text-[#0b4f35] truncate">
-              مسجد بلال بن رباح
-            </h1>
-            <p className="text-xs text-slate-500 truncate">
-              بوابة ولي الأمر: {currentUser.name}
-            </p>
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src="/mosque-logo.jpg"
+              alt="شعار مسجد بلال بن رباح"
+              className="w-10 h-10 rounded-xl object-contain border border-slate-200 bg-white p-0.5 shrink-0"
+            />
+            <div className="min-w-0">
+              <h1 className="font-mosque text-xl sm:text-2xl font-bold text-[#0b4f35] truncate">
+                مسجد بلال بن رباح
+              </h1>
+              <p className="text-xs text-slate-500 truncate">
+                بوابة ولي الأمر: {currentUser.name}
+              </p>
+            </div>
           </div>
           <button
             type="button"

@@ -155,6 +155,31 @@ const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 let pgPool: PgPool | null = null;
 let pgWriteChain: Promise<void> = Promise.resolve();
 
+let db: ServerDatabase = loadDatabase();
+let processedOpIdSet = new Set<string>(db.processedOpIds);
+
+const passwordStore: {
+  adminPassHash: string | null;
+  groupPassHashes: Record<string, string>;
+} = {
+  adminPassHash: db.adminPassHash,
+  groupPassHashes: Object.fromEntries(
+    db.groups.filter((g) => Boolean(g.passHash)).map((g) => [g.id, g.passHash as string])
+  ),
+};
+
+function getAdminPassHash(): string | null {
+  return passwordStore.adminPassHash || db.adminPassHash || null;
+}
+
+function getGroupPassHash(groupId: string): string | null {
+  if (passwordStore.groupPassHashes[groupId]) {
+    return passwordStore.groupPassHashes[groupId];
+  }
+  const grp = db.groups.find((g) => g.id === groupId);
+  return grp?.passHash || null;
+}
+
 function saveDatabase(data: ServerDatabase): void {
   try {
     ensureDataDir();
@@ -166,7 +191,13 @@ function saveDatabase(data: ServerDatabase): void {
   }
 
   if (pgPool) {
-    const json = JSON.stringify(data);
+    // Strip password hashes from mosque_state so passwords live strictly in mosque_passwords
+    const stateWithoutPasswords: ServerDatabase = {
+      ...data,
+      adminPassHash: null,
+      groups: data.groups.map((g) => ({ ...g, passHash: null })),
+    };
+    const json = JSON.stringify(stateWithoutPasswords);
     const now = Date.now();
     const poolRef = pgPool;
     pgWriteChain = pgWriteChain
@@ -188,13 +219,9 @@ function saveDatabase(data: ServerDatabase): void {
 function savePasswordsToPostgres(): void {
   if (!pgPool) return;
   const poolRef = pgPool;
-  const groupPassHashes: Record<string, string> = {};
-  for (const g of db.groups) {
-    if (g.passHash) groupPassHashes[g.id] = g.passHash;
-  }
   const payload = JSON.stringify({
-    adminPassHash: db.adminPassHash,
-    groupPassHashes,
+    adminPassHash: passwordStore.adminPassHash,
+    groupPassHashes: passwordStore.groupPassHashes,
   });
   const now = Date.now();
   pgWriteChain = pgWriteChain
@@ -242,19 +269,33 @@ async function initPostgres(): Promise<void> {
       if (Array.isArray(parsed.groups) && parsed.groups.length > 0) {
         db = normalizeLoadedDatabase(parsed);
         processedOpIdSet = new Set(db.processedOpIds);
+        // Backwards compatibility: seed passwordStore from legacy mosque_state if present
+        if (db.adminPassHash && !passwordStore.adminPassHash) {
+          passwordStore.adminPassHash = db.adminPassHash;
+        }
+        for (const g of db.groups) {
+          if (g.passHash && !passwordStore.groupPassHashes[g.id]) {
+            passwordStore.groupPassHashes[g.id] = g.passHash;
+          }
+        }
         console.log('Loaded database from PostgreSQL / Supabase');
       }
     } else {
+      const stateWithoutPasswords: ServerDatabase = {
+        ...db,
+        adminPassHash: null,
+        groups: db.groups.map((g) => ({ ...g, passHash: null })),
+      };
       await pgPool.query(
         `INSERT INTO mosque_state (id, data, updated_at)
          VALUES ('main', $1::jsonb, $2)
          ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-        [JSON.stringify(db), Date.now()]
+        [JSON.stringify(stateWithoutPasswords), Date.now()]
       );
       console.log('Initialized PostgreSQL / Supabase database');
     }
 
-    // Load dedicated password table and merge safely (never overwrite with empty)
+    // Always treat mosque_passwords as primary source of truth for passwords
     const passRes = await pgPool.query('SELECT data FROM mosque_passwords WHERE id = $1', ['main']);
     if (passRes.rows.length > 0 && passRes.rows[0].data) {
       const passData = passRes.rows[0].data as {
@@ -262,14 +303,18 @@ async function initPostgres(): Promise<void> {
         groupPassHashes?: Record<string, string>;
       };
       if (typeof passData.adminPassHash === 'string' && passData.adminPassHash) {
+        passwordStore.adminPassHash = passData.adminPassHash;
         db.adminPassHash = passData.adminPassHash;
       }
       if (passData.groupPassHashes && typeof passData.groupPassHashes === 'object') {
-        for (const g of db.groups) {
-          const savedHash = passData.groupPassHashes[g.id];
+        for (const [gid, savedHash] of Object.entries(passData.groupPassHashes)) {
           if (typeof savedHash === 'string' && savedHash) {
-            g.passHash = savedHash;
+            passwordStore.groupPassHashes[gid] = savedHash;
           }
+        }
+        for (const g of db.groups) {
+          const savedHash = passwordStore.groupPassHashes[g.id];
+          if (savedHash) g.passHash = savedHash;
         }
       }
     } else {
@@ -280,9 +325,6 @@ async function initPostgres(): Promise<void> {
     pgPool = null;
   }
 }
-
-let db: ServerDatabase = loadDatabase();
-let processedOpIdSet = new Set<string>(db.processedOpIds);
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -501,7 +543,7 @@ function buildPublicGroups(): GroupInfo[] {
     id: g.id,
     name: g.name,
     teacher: g.teacher,
-    hasPasscode: Boolean(g.passHash),
+    hasPasscode: Boolean(getGroupPassHash(g.id)),
   }));
 }
 
@@ -531,7 +573,7 @@ function buildScopedSnapshot(user: AuthUser) {
 
 function isAdminConfigured(): boolean {
   const envPass = (process.env.ADMIN_PASSCODE || '').trim();
-  return Boolean(envPass || db.adminPassHash);
+  return Boolean(envPass || getAdminPassHash());
 }
 
 function applyOperation(op: SyncOperation, user: AuthUser): { ok: boolean; summary?: string } {
@@ -690,17 +732,21 @@ function applyOperation(op: SyncOperation, user: AuthUser): { ok: boolean; summa
       db.groups[existingIdx].name = name;
       db.groups[existingIdx].teacher = teacher;
       if (rawPass.length >= 4) {
-        db.groups[existingIdx].passHash = hashPassword(rawPass);
+        const hashed = hashPassword(rawPass);
+        db.groups[existingIdx].passHash = hashed;
+        passwordStore.groupPassHashes[id] = hashed;
         savePasswordsToPostgres();
       }
       return { ok: true, summary: `تحديث فوج ${name}` };
     } else {
       if (rawPass.length < 4) return { ok: false };
+      const hashed = hashPassword(rawPass);
+      passwordStore.groupPassHashes[id] = hashed;
       db.groups.push({
         id,
         name,
         teacher,
-        passHash: hashPassword(rawPass),
+        passHash: hashed,
       });
       savePasswordsToPostgres();
       return { ok: true, summary: `إضافة فوج ${name}` };
@@ -886,7 +932,9 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'يرجى اختيار كلمة مرور لا تقل عن 4 أحرف.' });
       return;
     }
-    db.adminPassHash = hashPassword(password);
+    const adminHash = hashPassword(password);
+    db.adminPassHash = adminHash;
+    passwordStore.adminPassHash = adminHash;
     saveDatabase(db);
     savePasswordsToPostgres();
 
@@ -979,7 +1027,7 @@ async function startServer(): Promise<void> {
       const envPass = (process.env.ADMIN_PASSCODE || '').trim();
       const valid = envPass
         ? verifyEnvPasscode(password, envPass)
-        : verifyPassword(password, db.adminPassHash);
+        : verifyPassword(password, getAdminPassHash());
 
       if (!valid) {
         res.status(401).json({ error: 'كلمة مرور الإدارة غير صحيحة.' });
@@ -1002,11 +1050,12 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'الفوج المحدد غير موجود.' });
       return;
     }
-    if (!grp.passHash) {
+    const grpHash = getGroupPassHash(grp.id);
+    if (!grpHash) {
       res.status(401).json({ error: 'لم يتم تعيين كلمة مرور لهذا الفوج من طرف الإدارة بعد.' });
       return;
     }
-    if (!verifyPassword(password, grp.passHash)) {
+    if (!verifyPassword(password, grpHash)) {
       res.status(401).json({ error: 'كلمة مرور الفوج غير صحيحة.' });
       return;
     }
@@ -1088,7 +1137,9 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'يرجى إدخال كلمة مرور لا تقل عن 4 أحرف.' });
       return;
     }
-    db.adminPassHash = hashPassword(newPassword);
+    const newAdminHash = hashPassword(newPassword);
+    db.adminPassHash = newAdminHash;
+    passwordStore.adminPassHash = newAdminHash;
     saveDatabase(db);
     savePasswordsToPostgres();
     const user = req.authUser as AuthUser;
@@ -1110,13 +1161,18 @@ async function startServer(): Promise<void> {
       const id = sanitizeText(obj.id, 80);
       const name = sanitizeText(obj.name, 120);
       if (!id || !name) continue;
-      const existing = db.groups.find((eg) => eg.id === id);
+      const existingHash = getGroupPassHash(id);
       const rawPass = typeof obj.pass === 'string' ? obj.pass.trim() : '';
+      let finalHash = existingHash;
+      if (rawPass.length >= 4) {
+        finalHash = hashPassword(rawPass);
+        passwordStore.groupPassHashes[id] = finalHash;
+      }
       nextGroups.push({
         id,
         name,
         teacher: sanitizeText(obj.teacher, 120),
-        passHash: rawPass.length >= 4 ? hashPassword(rawPass) : existing?.passHash || null,
+        passHash: finalHash,
       });
     }
 
@@ -1195,10 +1251,31 @@ async function startServer(): Promise<void> {
       });
     }
 
+    const rawNotes = Array.isArray(imported.parentNotes) ? imported.parentNotes : [];
+    const nextParentNotes: ParentNote[] = [];
+    for (const n of rawNotes) {
+      if (!n || typeof n !== 'object') continue;
+      const obj = n as Record<string, unknown>;
+      const id = sanitizeText(obj.id, 80);
+      const studentId = sanitizeText(obj.studentId, 80);
+      const groupId = sanitizeText(obj.groupId, 80);
+      const message = sanitizeText(obj.message, 600);
+      if (!id || !studentId || !groupId || !message) continue;
+      nextParentNotes.push({
+        id,
+        studentId,
+        groupId,
+        message,
+        senderName: sanitizeText(obj.senderName, 80) || 'الإدارة العامة',
+        createdAt: typeof obj.createdAt === 'number' ? obj.createdAt : Date.now(),
+      });
+    }
+
     db.groups = nextGroups;
     db.students = nextStudents;
     db.records = nextRecords;
     db.revisions = nextRevisions;
+    db.parentNotes = nextParentNotes;
     saveDatabase(db);
 
     const user = req.authUser as AuthUser;

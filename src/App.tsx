@@ -191,6 +191,7 @@ export default function App() {
   const [noteMessage, setNoteMessage] = useState('');
   const [noteSentFeedback, setNoteSentFeedback] = useState('');
   const [absenceAlertsOpen, setAbsenceAlertsOpen] = useState(false);
+  const [showParentWelcome, setShowParentWelcome] = useState(false);
 
   const updateLocalState = useCallback(
     (updater: (prev: LocalStoreState) => LocalStoreState) => {
@@ -746,6 +747,7 @@ export default function App() {
             saveSavedSession(data.user, data.token);
             setParentSnapshot(data.snapshot);
             saveSavedParentSnapshot(data.snapshot);
+            setShowParentWelcome(true);
             setCurrentUser(data.user);
             setNeedsReauthToSync(false);
             setAuthLoading(false);
@@ -778,6 +780,7 @@ export default function App() {
     saveSavedSession(parentUser, '');
     setParentSnapshot(null);
     saveSavedParentSnapshot(null);
+    setShowParentWelcome(true);
     setCurrentUser(parentUser);
     setAuthError('');
     setAuthLoading(false);
@@ -1007,6 +1010,7 @@ export default function App() {
       students: localState.snapshot.students,
       records: localState.snapshot.records,
       revisions: localState.snapshot.revisions,
+      parentNotes: localState.snapshot.parentNotes || [],
     };
     const dataStr =
       'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(payload, null, 2));
@@ -1031,6 +1035,7 @@ export default function App() {
         records: Array.isArray(parsed.records) ? parsed.records : [],
         revisions: Array.isArray(parsed.revisions) ? parsed.revisions : [],
         syncLogs: Array.isArray(parsed.syncLogs) ? parsed.syncLogs : [],
+        parentNotes: Array.isArray(parsed.parentNotes) ? parsed.parentNotes : [],
         serverTime: Date.now(),
       };
       updateLocalState((prev) => ({
@@ -1147,6 +1152,8 @@ export default function App() {
         parentNotes={(viewSnap.parentNotes || []).filter((n) =>
           matchedStudentIds.has(n.studentId)
         )}
+        initialShowWelcome={showParentWelcome}
+        onWelcomeDone={() => setShowParentWelcome(false)}
         onLogout={handleLogout}
       />
     );
@@ -1208,6 +1215,11 @@ export default function App() {
             >
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
+            <img
+              src="/mosque-logo.jpg"
+              alt="شعار مسجد بلال بن رباح"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-contain border border-slate-200 bg-white p-0.5 shrink-0"
+            />
             <span className="font-mosque text-lg sm:text-2xl font-bold text-[#0b4f35] truncate">
               مسجد بلال بن رباح
             </span>

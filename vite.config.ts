@@ -12,7 +12,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'quran/mutun.json'],
+        includeAssets: ['mosque-logo.jpg', 'icon.svg', 'apple-touch-icon.png', 'quran/mutun.json'],
         manifest: {
           id: '/',
           name: 'منظومة تحفيظ القرآن - مسجد بلال بن رباح',

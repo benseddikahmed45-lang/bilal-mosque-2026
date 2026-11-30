@@ -80,7 +80,14 @@ export function LoginView({
     <div className="min-h-screen flex flex-col justify-between bg-[#f6f8f7] px-4 py-10">
       <div className="max-w-md w-full mx-auto my-auto">
         <div className="text-center mb-8">
-          <p className="text-sm font-semibold text-[#0b4f35] mb-2">
+          <div className="mx-auto mb-3 w-24 h-24 rounded-2xl overflow-hidden bg-white border-2 border-[#0b4f35]/20 shadow-md p-1">
+            <img
+              src="/mosque-logo.jpg"
+              alt="شعار مسجد بلال بن رباح"
+              className="w-full h-full object-contain rounded-xl"
+            />
+          </div>
+          <p className="text-sm font-semibold text-[#0b4f35] mb-1">
             منظومة متابعة تحفيظ القرآن الكريم
           </p>
           <h1 className="font-mosque text-3xl sm:text-4xl font-bold text-slate-900">
