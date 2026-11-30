@@ -118,6 +118,15 @@ function isJsonResponse(res: Response): boolean {
   return ct.toLowerCase().includes('application/json');
 }
 
+function getMaxSnapshotUpdatedAt(snap: AppSnapshot): number {
+  let maxTs = 0;
+  for (const s of snap.students || []) if (s.updatedAt > maxTs) maxTs = s.updatedAt;
+  for (const r of snap.records || []) if (r.updatedAt > maxTs) maxTs = r.updatedAt;
+  for (const r of snap.revisions || []) if (r.updatedAt > maxTs) maxTs = r.updatedAt;
+  for (const n of snap.parentNotes || []) if (n.createdAt > maxTs) maxTs = n.createdAt;
+  return maxTs;
+}
+
 function isSeedOnlySnapshot(snap: AppSnapshot): boolean {
   const groups = snap.groups || [];
   const students = snap.students || [];
@@ -164,6 +173,7 @@ export default function App() {
   serverAvailableRef.current = serverAvailable;
   const isStaticHostRef = useRef<boolean>(false);
   const serverNeedsAdminInitRef = useRef<boolean>(false);
+  const hasFetchedFromCloudRef = useRef<boolean>(false);
   const [adminConfigured, setAdminConfigured] = useState<boolean>(true);
   const [publicGroups, setPublicGroups] = useState<GroupInfo[]>(
     () => loadLocalState().snapshot.groups
@@ -252,6 +262,7 @@ export default function App() {
         groups: GroupInfo[];
       };
       isStaticHostRef.current = false;
+      hasFetchedFromCloudRef.current = true;
       setServerAvailable(true);
       serverAvailableRef.current = true;
       serverNeedsAdminInitRef.current = !data.adminConfigured;
@@ -393,13 +404,16 @@ export default function App() {
           return;
         }
         if (res.ok) {
+          hasFetchedFromCloudRef.current = true;
           const data = (await res.json()) as { snapshot: LocalStoreState['snapshot'] };
           const localSnap = localStateRef.current.snapshot;
           if (
             activeUser?.role === 'admin' &&
+            hasFetchedFromCloudRef.current &&
             isSeedOnlySnapshot(data.snapshot) &&
             localSnap.groups.length > 0 &&
-            !isSeedOnlySnapshot(localSnap)
+            !isSeedOnlySnapshot(localSnap) &&
+            getMaxSnapshotUpdatedAt(localSnap) > 0
           ) {
             // Protect real local data from being overwritten by an empty/reset server seed
             await fetch('/api/import', {
@@ -600,11 +614,25 @@ export default function App() {
         } else if (isJsonResponse(res)) {
           const data = await res.json();
           if (!res.ok) {
-            setAuthError(data.error || 'بيانات الدخول غير صحيحة.');
-            setAuthLoading(false);
-            return;
-          }
+            const localVerifier = localStateRef.current.offlineVerifiers[role];
+            const serverHasNoGroupPass =
+              role !== 'admin' &&
+              typeof data.error === 'string' &&
+              data.error.includes('لم يتم تعيين كلمة مرور لهذا الفوج');
+            if (
+              serverHasNoGroupPass &&
+              localVerifier &&
+              (await verifyOfflinePassword(password, localVerifier))
+            ) {
+              // Server restarted without persistent DB; fall back to local verified group session
+            } else {
+              setAuthError(data.error || 'بيانات الدخول غير صحيحة.');
+              setAuthLoading(false);
+              return;
+            }
+          } else {
           isStaticHostRef.current = false;
+          hasFetchedFromCloudRef.current = true;
           setServerAvailable(true);
           serverAvailableRef.current = true;
           tokenRef.current = data.token;
@@ -616,9 +644,11 @@ export default function App() {
           const localSnap = localStateRef.current.snapshot;
           if (
             data.user?.role === 'admin' &&
+            hasFetchedFromCloudRef.current &&
             isSeedOnlySnapshot(data.snapshot) &&
             localSnap.groups.length > 0 &&
-            !isSeedOnlySnapshot(localSnap)
+            !isSeedOnlySnapshot(localSnap) &&
+            getMaxSnapshotUpdatedAt(localSnap) > 0
           ) {
             await fetch('/api/import', {
               method: 'POST',
@@ -657,6 +687,7 @@ export default function App() {
             setTimeout(() => syncWithServer(), 50);
           }
           return;
+          }
         }
       } catch {
         // Network error / server unreachable — fall through to offline verification

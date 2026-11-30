@@ -185,6 +185,33 @@ function saveDatabase(data: ServerDatabase): void {
   }
 }
 
+function savePasswordsToPostgres(): void {
+  if (!pgPool) return;
+  const poolRef = pgPool;
+  const groupPassHashes: Record<string, string> = {};
+  for (const g of db.groups) {
+    if (g.passHash) groupPassHashes[g.id] = g.passHash;
+  }
+  const payload = JSON.stringify({
+    adminPassHash: db.adminPassHash,
+    groupPassHashes,
+  });
+  const now = Date.now();
+  pgWriteChain = pgWriteChain
+    .then(() =>
+      poolRef.query(
+        `INSERT INTO mosque_passwords (id, data, updated_at)
+         VALUES ('main', $1::jsonb, $2)
+         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+        [payload, now]
+      )
+    )
+    .then(() => undefined)
+    .catch((err) => {
+      console.error('PostgreSQL passwords save error:', err);
+    });
+}
+
 async function initPostgres(): Promise<void> {
   if (!DATABASE_URL) return;
   try {
@@ -201,6 +228,14 @@ async function initPostgres(): Promise<void> {
         updated_at BIGINT NOT NULL
       );
     `);
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS mosque_passwords (
+        id TEXT PRIMARY KEY,
+        data JSONB NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+    `);
+
     const res = await pgPool.query('SELECT data FROM mosque_state WHERE id = $1', ['main']);
     if (res.rows.length > 0 && res.rows[0].data) {
       const parsed = res.rows[0].data as Partial<ServerDatabase>;
@@ -208,16 +243,38 @@ async function initPostgres(): Promise<void> {
         db = normalizeLoadedDatabase(parsed);
         processedOpIdSet = new Set(db.processedOpIds);
         console.log('Loaded database from PostgreSQL / Supabase');
-        return;
       }
+    } else {
+      await pgPool.query(
+        `INSERT INTO mosque_state (id, data, updated_at)
+         VALUES ('main', $1::jsonb, $2)
+         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+        [JSON.stringify(db), Date.now()]
+      );
+      console.log('Initialized PostgreSQL / Supabase database');
     }
-    await pgPool.query(
-      `INSERT INTO mosque_state (id, data, updated_at)
-       VALUES ('main', $1::jsonb, $2)
-       ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-      [JSON.stringify(db), Date.now()]
-    );
-    console.log('Initialized PostgreSQL / Supabase database');
+
+    // Load dedicated password table and merge safely (never overwrite with empty)
+    const passRes = await pgPool.query('SELECT data FROM mosque_passwords WHERE id = $1', ['main']);
+    if (passRes.rows.length > 0 && passRes.rows[0].data) {
+      const passData = passRes.rows[0].data as {
+        adminPassHash?: string | null;
+        groupPassHashes?: Record<string, string>;
+      };
+      if (typeof passData.adminPassHash === 'string' && passData.adminPassHash) {
+        db.adminPassHash = passData.adminPassHash;
+      }
+      if (passData.groupPassHashes && typeof passData.groupPassHashes === 'object') {
+        for (const g of db.groups) {
+          const savedHash = passData.groupPassHashes[g.id];
+          if (typeof savedHash === 'string' && savedHash) {
+            g.passHash = savedHash;
+          }
+        }
+      }
+    } else {
+      savePasswordsToPostgres();
+    }
   } catch (err) {
     console.error('PostgreSQL init error (falling back to local JSON):', err);
     pgPool = null;
@@ -634,6 +691,7 @@ function applyOperation(op: SyncOperation, user: AuthUser): { ok: boolean; summa
       db.groups[existingIdx].teacher = teacher;
       if (rawPass.length >= 4) {
         db.groups[existingIdx].passHash = hashPassword(rawPass);
+        savePasswordsToPostgres();
       }
       return { ok: true, summary: `تحديث فوج ${name}` };
     } else {
@@ -644,6 +702,7 @@ function applyOperation(op: SyncOperation, user: AuthUser): { ok: boolean; summa
         teacher,
         passHash: hashPassword(rawPass),
       });
+      savePasswordsToPostgres();
       return { ok: true, summary: `إضافة فوج ${name}` };
     }
   }
@@ -829,6 +888,7 @@ async function startServer(): Promise<void> {
     }
     db.adminPassHash = hashPassword(password);
     saveDatabase(db);
+    savePasswordsToPostgres();
 
     const user: AuthUser = { role: 'admin', name: 'الإدارة العامة' };
     const token = signToken(user);
@@ -1030,6 +1090,7 @@ async function startServer(): Promise<void> {
     }
     db.adminPassHash = hashPassword(newPassword);
     saveDatabase(db);
+    savePasswordsToPostgres();
     const user = req.authUser as AuthUser;
     const offlineVerifier = createOfflineVerifier('admin', newPassword, user);
     res.json({ ok: true, offlineVerifier });
