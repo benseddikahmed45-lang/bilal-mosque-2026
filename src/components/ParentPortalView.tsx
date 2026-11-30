@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -46,20 +46,6 @@ export function ParentPortalView({
   onLogout,
 }: ParentPortalViewProps) {
   const [showWelcome, setShowWelcome] = useState(initialShowWelcome);
-  const [secondsLeft, setSecondsLeft] = useState(10);
-
-  useEffect(() => {
-    if (!showWelcome) return;
-    if (secondsLeft <= 0) {
-      setShowWelcome(false);
-      onWelcomeDone?.();
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setSecondsLeft((s) => s - 1);
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [showWelcome, secondsLeft, onWelcomeDone]);
   const [selectedStudentId, setSelectedStudentId] = useState<string>(
     () => students[0]?.id || ''
   );
@@ -139,7 +125,6 @@ export function ParentPortalView({
   const activeGroup = activeStudent ? groupMap.get(activeStudent.groupId) : undefined;
 
   if (showWelcome) {
-    const progressPct = Math.round(((10 - secondsLeft) / 10) * 100);
     return (
       <div className="min-h-screen bg-gradient-to-b from-[#0b4f35] via-[#0e6041] to-[#083926] text-white flex flex-col items-center justify-center px-4 py-8">
         <div className="max-w-2xl w-full bg-white/10 backdrop-blur-md border border-white/20 rounded-3xl p-6 sm:p-10 shadow-2xl text-center space-y-6">
@@ -171,30 +156,18 @@ export function ParentPortalView({
             </p>
           </div>
 
-          <div className="pt-2 space-y-3">
-            <div className="w-full max-w-xs mx-auto bg-white/15 rounded-full h-2 overflow-hidden">
-              <div
-                className="bg-[#f7e3a1] h-full transition-all duration-1000 ease-linear"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
-              <span className="text-xs text-emerald-100 tabular-nums">
-                سيتم الدخول تلقائياً خلال {secondsLeft} ثوانٍ...
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowWelcome(false);
-                  onWelcomeDone?.();
-                }}
-                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-white text-[#0b4f35] hover:bg-emerald-50 font-bold text-sm shadow transition-colors cursor-pointer"
-              >
-                <span>دخول الآن</span>
-                <ArrowLeft className="w-4 h-4" />
-              </button>
-            </div>
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowWelcome(false);
+                onWelcomeDone?.();
+              }}
+              className="inline-flex items-center gap-1.5 px-6 py-2.5 rounded-xl bg-white text-[#0b4f35] hover:bg-emerald-50 font-bold text-sm shadow transition-colors cursor-pointer"
+            >
+              <span>تخطي</span>
+              <ArrowLeft className="w-4 h-4" />
+            </button>
           </div>
         </div>
       </div>
